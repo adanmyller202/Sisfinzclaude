@@ -5,7 +5,8 @@ import { CurrencyCode } from '../types';
 import { formatCurrency } from './currency';
 
 const DETAIL_OVERLAY_ID = 'sisfinz-statement-detail-overlay';
-const BOUND_ROW_ATTR = 'data-sisfinz-stmt-bound';
+const GROUPED_ROOT_ID = 'sisfinz-grouped-statement-root';
+const GROUPED_STYLE_ID = 'sisfinz-grouped-statement-styles';
 
 interface CachedAccount {
   id: string;
@@ -74,19 +75,36 @@ interface CachedAdjustment {
   amountDelta: number;
   date: string;
   createdAt: string;
-  actionType?:
-    | 'deleted'
-    | 'unchecked'
-    | 'manual'
-    | 'zeroed'
-    | 'account_deleted'
-    | 'account_created';
+  actionType?: 'deleted' | 'unchecked' | 'manual';
   sourceKind?: 'bill' | 'income' | 'expense' | 'account';
   sourceId?: string;
   sourceName?: string;
   sourceCategory?: string;
   sourceMonth?: string;
   realAccountName?: string;
+}
+
+interface CachedTransfer {
+  id: string;
+  fromAccountName?: string;
+  toAccountName?: string;
+  amount: number;
+  date?: string;
+  createdAt?: string;
+}
+
+interface ParsedStatementRow {
+  title: string;
+  displayTitle: string;
+  detail: string;
+  categoryPill: string;
+  accountMeta: string;
+  dateLabel: string;
+  dateYMD: string;
+  timeHHMM: string;
+  amountText: string;
+  direction: 'in' | 'out' | 'transfer';
+  kind: 'income' | 'expense' | 'bill' | 'transfer' | 'saving' | 'adjustment' | 'reversal';
 }
 
 let initialized = false;
@@ -99,21 +117,16 @@ const incomesMap = new Map<string, CachedIncome>();
 const expensesMap = new Map<string, CachedExpense>();
 const statusMap = new Map<string, CachedStatus>();
 const adjustmentsMap = new Map<string, CachedAdjustment>();
+const transfersMap = new Map<string, CachedTransfer>();
 
 let seededAccounts = false;
 let seededBills = false;
 let seededIncomes = false;
 let seededExpenses = false;
 let seededStatuses = false;
-let seededTransfers = false;
-let seededSavingsTx = false;
 
 // Deduplication guard so deleting a bill + its monthly_status never logs twice
 const recentEventKeys = new Map<string, number>();
-
-// Track recent financial movements (from bills, incomes, expenses, transfers, savings)
-// so we don't misclassify their side-effect account balance changes as manual adjustments
-const recentExplainedDeltas: Array<{ absAmount: number; ts: number }> = [];
 
 function sanitizePayload<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
@@ -143,6 +156,15 @@ function formatLocalDateYYYYMMDD(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
+function formatTimeHHMMFromIso(iso?: string): string {
+  if (!iso || iso.length < 16 || !iso.includes('T')) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
 function formatMonthShort(yyyyMm?: string): string {
   if (!yyyyMm || !/^\d{4}-\d{2}$/.test(yyyyMm)) return '';
   const [y, m] = yyyyMm.split('-').map(Number);
@@ -159,51 +181,6 @@ function markEventKey(key: string): boolean {
   if (recentEventKeys.has(key)) return false;
   recentEventKeys.set(key, now);
   return true;
-}
-
-function noteExplainedDelta(amount: number) {
-  const absAmount = Math.round(Math.abs(Number(amount) || 0) * 100) / 100;
-  if (absAmount < 0.01) return;
-  const now = Date.now();
-  recentExplainedDeltas.push({ absAmount, ts: now });
-  while (recentExplainedDeltas.length > 40) {
-    recentExplainedDeltas.shift();
-  }
-}
-
-function isDeltaRecentlyExplained(delta: number): boolean {
-  const absDelta = Math.round(Math.abs(delta) * 100) / 100;
-  const now = Date.now();
-  return recentExplainedDeltas.some(
-    (entry) => now - entry.ts <= 6000 && Math.abs(entry.absAmount - absDelta) < 0.05
-  );
-}
-
-function hasRecentAdjustmentForAccount(accountId: string, delta: number): boolean {
-  const now = Date.now();
-  for (const adj of adjustmentsMap.values()) {
-    if (adj.accountId !== accountId) continue;
-    if (Math.abs((Number(adj.amountDelta) || 0) - delta) >= 0.05) continue;
-    const createdMs = new Date(adj.createdAt || '').getTime();
-    if (!Number.isNaN(createdMs) && now - createdMs <= 12000) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function appendAdjustmentToLocalCache(uid: string, adj: CachedAdjustment) {
-  try {
-    const key = `mc_acc_${uid}_adjustments`;
-    const raw = localStorage.getItem(key);
-    const list: CachedAdjustment[] = raw ? JSON.parse(raw) : [];
-    const next = Array.isArray(list)
-      ? [adj, ...list.filter((item) => item.id !== adj.id)]
-      : [adj];
-    localStorage.setItem(key, JSON.stringify(next));
-  } catch {
-    // ignore
-  }
 }
 
 function getAccountById(accountId?: string): CachedAccount | null {
@@ -254,11 +231,9 @@ async function recordBalanceMovementInStatement(params: {
   if (Math.abs(delta) < 0.01) return;
   if (!markEventKey(params.dedupKey)) return;
 
-  noteExplainedDelta(delta);
-
   const acc = getAccountById(params.accountId);
   const realAccountName = acc?.name || 'Conta';
-  const currency: CurrencyCode = (acc?.currency || 'ARS') as CurrencyCode;
+  const currency: CurrencyCode = acc?.currency || 'ARS';
   const currentBal = Number(acc?.currentBalance ?? 0);
   const now = new Date();
   const adjustmentId = `adj_rev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -291,9 +266,6 @@ async function recordBalanceMovementInStatement(params: {
     sourceMonth: params.sourceMonth || '',
   };
 
-  adjustmentsMap.set(adjustmentId, payload);
-  appendAdjustmentToLocalCache(uid, payload);
-
   try {
     await setDoc(
       doc(db, 'users', uid, 'account_adjustments', adjustmentId),
@@ -302,93 +274,6 @@ async function recordBalanceMovementInStatement(params: {
   } catch (err) {
     console.warn('[statementActivityEnhancer] Could not record movement:', err);
   }
-}
-
-async function recordDirectAccountMovementInStatement(params: {
-  dedupKey: string;
-  actionType: 'zeroed' | 'manual' | 'account_deleted' | 'account_created';
-  account: CachedAccount;
-  previousBalance: number;
-  newBalance: number;
-}) {
-  const uid = currentUid || auth.currentUser?.uid;
-  if (!uid) return;
-  const delta = Math.round((params.newBalance - params.previousBalance) * 100) / 100;
-  if (Math.abs(delta) < 0.01) return;
-  if (!markEventKey(params.dedupKey)) return;
-
-  const now = new Date();
-  const adjustmentId = `adj_acc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const currency: CurrencyCode = (params.account.currency || 'ARS') as CurrencyCode;
-
-  const displayLabel =
-    params.actionType === 'zeroed'
-      ? `Conta zerada • ${params.account.name}`
-      : params.actionType === 'account_deleted'
-      ? `Conta excluída • ${params.account.name}`
-      : params.actionType === 'account_created'
-      ? `Nova conta • ${params.account.name}`
-      : params.account.name;
-
-  const payload: CachedAdjustment & { userId: string } = {
-    id: adjustmentId,
-    userId: uid,
-    accountId: params.account.id,
-    accountName: displayLabel,
-    realAccountName: params.account.name,
-    currency,
-    previousBalance: params.previousBalance,
-    newBalance: params.newBalance,
-    amountDelta: delta,
-    date: formatLocalDateYYYYMMDD(now),
-    createdAt: now.toISOString(),
-    actionType: params.actionType,
-    sourceKind: 'account',
-    sourceId: params.account.id,
-    sourceName: params.account.name,
-  };
-
-  adjustmentsMap.set(adjustmentId, payload);
-  appendAdjustmentToLocalCache(uid, payload);
-
-  try {
-    await setDoc(
-      doc(db, 'users', uid, 'account_adjustments', adjustmentId),
-      sanitizePayload(payload)
-    );
-  } catch (err) {
-    console.warn('[statementActivityEnhancer] Could not record account movement:', err);
-  }
-}
-
-function handleDirectAccountBalanceChange(prev: CachedAccount, next: CachedAccount) {
-  const delta = Math.round((next.currentBalance - prev.currentBalance) * 100) / 100;
-  if (Math.abs(delta) < 0.01) return;
-
-  const isZeroing = prev.currentBalance !== 0 && Math.abs(next.currentBalance) < 0.0001;
-
-  // Wait briefly so any companion write (useAccounts adjustment, bill/income/expense/transfer/saving) arrives first
-  window.setTimeout(() => {
-    if (hasRecentAdjustmentForAccount(next.id, delta)) {
-      enhanceStatementRowsInDOM();
-      return;
-    }
-    if (!isZeroing && isDeltaRecentlyExplained(delta)) {
-      return;
-    }
-    // Even if zeroing happened by paying a bill/expense of the exact remaining balance, don't duplicate
-    if (isZeroing && isDeltaRecentlyExplained(delta)) {
-      return;
-    }
-
-    void recordDirectAccountMovementInStatement({
-      dedupKey: `acc_bal_${next.id}_${prev.currentBalance}_${next.currentBalance}`,
-      actionType: isZeroing ? 'zeroed' : 'manual',
-      account: next,
-      previousBalance: prev.currentBalance,
-      newBalance: next.currentBalance,
-    });
-  }, 850);
 }
 
 function handleBillRemoved(bill: CachedBill) {
@@ -606,6 +491,462 @@ function handleStatusReverted(prevStatus: CachedStatus, wasRemoved: boolean) {
 }
 
 // ============================================================================
+// DATE PARSING & DAILY GROUPING HELPERS
+// ============================================================================
+
+const MONTH_NAME_MAP: Record<string, string> = {
+  janeiro: '01', enero: '01', january: '01', jan: '01', ene: '01',
+  fevereiro: '02', febrero: '02', february: '02', fev: '02', feb: '02',
+  marco: '03', marzo: '03', march: '03', mar: '03',
+  abril: '04', april: '04', abr: '04', apr: '04',
+  maio: '05', mayo: '05', may: '05', mai: '05',
+  junho: '06', junio: '06', june: '06', jun: '06',
+  julho: '07', julio: '07', july: '07', jul: '07',
+  agosto: '08', august: '08', ago: '08', aug: '08',
+  setembro: '09', septiembre: '09', september: '09', set: '09', sep: '09',
+  outubro: '10', octubre: '10', october: '10', out: '10', oct: '10',
+  novembro: '11', noviembre: '11', november: '11', nov: '11',
+  dezembro: '12', diciembre: '12', december: '12', dez: '12', dic: '12', dec: '12',
+};
+
+function parseLocalizedDateToYMD(text: string): string | null {
+  const norm = normalizeText(text).replace(/[.,]/g, ' ');
+  const yearMatch = norm.match(/\b(20\d{2})\b/);
+  if (!yearMatch) return null;
+  const year = yearMatch[1];
+
+  const tokens = norm.split(/\s+/).filter(Boolean);
+  let month: string | null = null;
+  let day: string | null = null;
+
+  for (const tok of tokens) {
+    if (!month && MONTH_NAME_MAP[tok]) {
+      month = MONTH_NAME_MAP[tok];
+    } else if (!day && /^\d{1,2}$/.test(tok)) {
+      const n = Number(tok);
+      if (n >= 1 && n <= 31) {
+        day = String(n).padStart(2, '0');
+      }
+    }
+  }
+
+  if (!month || !day) return null;
+  return `${year}-${month}-${day}`;
+}
+
+function detectLocaleLang(): 'es' | 'pt' {
+  const headings = document.querySelectorAll('h3, button');
+  for (const el of Array.from(headings)) {
+    const t = normalizeText(el.textContent || '');
+    if (t.includes('extracto') || t.includes('movimientos') || t.includes('cuentas')) {
+      return 'es';
+    }
+    if (t.includes('extrato') || t.includes('movimentacoes') || t.includes('contas')) {
+      return 'pt';
+    }
+  }
+  return 'pt';
+}
+
+function formatMonthBanner(yyyyMm: string, lang: 'es' | 'pt'): string {
+  if (!/^\d{4}-\d{2}$/.test(yyyyMm)) return yyyyMm.toUpperCase();
+  const [y, m] = yyyyMm.split('-').map(Number);
+  const dt = new Date(y, (m || 1) - 1, 1);
+  const locale = lang === 'es' ? 'es-ES' : 'pt-BR';
+  const monthName = dt.toLocaleDateString(locale, { month: 'long' });
+  const preposition = 'de';
+  return `${monthName} ${preposition} ${y}`.toUpperCase();
+}
+
+function getDayColumnMeta(
+  ymd: string,
+  lang: 'es' | 'pt'
+): { dayNum: string; subLabel: string; isToday: boolean; isYesterday: boolean } {
+  const today = new Date();
+  const todayYMD = formatLocalDateYYYYMMDD(today);
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  const yesterdayYMD = formatLocalDateYYYYMMDD(yesterday);
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
+    return { dayNum: '--', subLabel: '', isToday: false, isYesterday: false };
+  }
+
+  const dayNum = ymd.slice(8, 10);
+  if (ymd === todayYMD) {
+    return {
+      dayNum,
+      subLabel: lang === 'es' ? 'HOY' : 'HOJE',
+      isToday: true,
+      isYesterday: false,
+    };
+  }
+  if (ymd === yesterdayYMD) {
+    return {
+      dayNum,
+      subLabel: lang === 'es' ? 'AYER' : 'ONTEM',
+      isToday: false,
+      isYesterday: true,
+    };
+  }
+
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  const locale = lang === 'es' ? 'es-ES' : 'pt-BR';
+  const weekday = dt
+    .toLocaleDateString(locale, { weekday: 'short' })
+    .replace(/\.$/, '')
+    .slice(0, 3)
+    .toUpperCase();
+
+  return { dayNum, subLabel: weekday, isToday: false, isYesterday: false };
+}
+
+function resolveTimeForRow(
+  titleNorm: string,
+  detailNorm: string,
+  dateYMD: string,
+  parsedAmt: number,
+  direction: 'in' | 'out' | 'transfer'
+): string {
+  // 1. Adjustments / reversals
+  if (
+    titleNorm.includes('ajuste de saldo') ||
+    titleNorm.includes('exclusao') ||
+    titleNorm.includes('estorno')
+  ) {
+    for (const adj of adjustmentsMap.values()) {
+      if (
+        adj.date === dateYMD &&
+        Math.abs(Math.abs(adj.amountDelta) - parsedAmt) < 0.05
+      ) {
+        return formatTimeHHMMFromIso(adj.createdAt);
+      }
+    }
+  }
+
+  // 2. Transfers
+  if (direction === 'transfer') {
+    for (const tr of transfersMap.values()) {
+      const trDate = (tr.date || tr.createdAt || '').slice(0, 10);
+      if (trDate === dateYMD && Math.abs((Number(tr.amount) || 0) - parsedAmt) < 0.05) {
+        return formatTimeHHMMFromIso(tr.createdAt);
+      }
+    }
+  }
+
+  // 3. Expenses
+  if (direction === 'out') {
+    for (const exp of expensesMap.values()) {
+      const expDate = (exp.date || exp.createdAt || '').slice(0, 10);
+      if (
+        normalizeText(exp.name) === titleNorm &&
+        expDate === dateYMD &&
+        (parsedAmt <= 0 || Math.abs((Number(exp.amount) || 0) - parsedAmt) < 0.05)
+      ) {
+        return formatTimeHHMMFromIso(exp.createdAt);
+      }
+    }
+  }
+
+  // 4. Completed statuses (incomes / bills)
+  for (const st of statusMap.values()) {
+    if (!st.isCompleted || !st.completedAt) continue;
+    const stDate = st.completedAt.slice(0, 10);
+    if (stDate !== dateYMD) continue;
+    if (direction === 'in' && st.itemType === 'income') {
+      const inc = incomesMap.get(st.itemId);
+      if (inc && normalizeText(inc.name) === titleNorm) {
+        return formatTimeHHMMFromIso(st.completedAt);
+      }
+    } else if (direction === 'out' && st.itemType === 'bill') {
+      const bill = billsMap.get(st.itemId);
+      if (bill && normalizeText(bill.name) === titleNorm) {
+        return formatTimeHHMMFromIso(st.completedAt);
+      }
+    }
+  }
+
+  // Suppress unused warning
+  void detailNorm;
+  return '';
+}
+
+function getKindSvgIcon(
+  kind: ParsedStatementRow['kind'],
+  direction: 'in' | 'out' | 'transfer'
+): string {
+  if (kind === 'transfer' || direction === 'transfer') {
+    return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>`;
+  }
+  if (kind === 'reversal') {
+    return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>`;
+  }
+  if (kind === 'adjustment') {
+    return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/></svg>`;
+  }
+  if (direction === 'in') {
+    return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M17 7 7 17"/><path d="M17 17H7V7"/></svg>`;
+  }
+  return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M7 7h10v10"/></svg>`;
+}
+
+function injectGroupedStatementStyles() {
+  if (document.getElementById(GROUPED_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = GROUPED_STYLE_ID;
+  style.textContent = `
+    #${GROUPED_ROOT_ID} {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .sf-stmt-month-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .sf-stmt-month-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 2px 4px;
+    }
+    .sf-stmt-month-label {
+      font-size: 10.5px;
+      font-weight: 900;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: #047857;
+      white-space: nowrap;
+    }
+    .dark .sf-stmt-month-label {
+      color: #34d399;
+    }
+    .sf-stmt-month-line {
+      flex: 1;
+      height: 1px;
+      background: linear-gradient(90deg, rgba(16, 185, 129, 0.25), transparent);
+    }
+    .sf-stmt-day-block {
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr);
+      gap: 10px;
+      align-items: start;
+      padding: 12px 12px 12px 10px;
+      border-radius: 22px;
+      background: rgba(255, 255, 255, 0.86);
+      border: 1px solid rgba(16, 185, 129, 0.14);
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
+    }
+    .dark .sf-stmt-day-block {
+      background: rgba(15, 23, 42, 0.62);
+      border-color: rgba(16, 185, 129, 0.18);
+      box-shadow: 0 4px 18px rgba(0, 0, 0, 0.22);
+    }
+    .sf-stmt-day-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      padding-top: 2px;
+      user-select: none;
+    }
+    .sf-stmt-day-num {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 18px;
+      font-weight: 900;
+      line-height: 1.05;
+      color: #0f172a;
+      letter-spacing: -0.03em;
+    }
+    .dark .sf-stmt-day-num {
+      color: #f8fafc;
+    }
+    .sf-stmt-day-col.is-today .sf-stmt-day-num {
+      color: #059669;
+    }
+    .dark .sf-stmt-day-col.is-today .sf-stmt-day-num {
+      color: #34d399;
+    }
+    .sf-stmt-day-sub {
+      margin-top: 3px;
+      font-size: 9px;
+      font-weight: 900;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #64748b;
+    }
+    .dark .sf-stmt-day-sub {
+      color: #94a3b8;
+    }
+    .sf-stmt-day-col.is-today .sf-stmt-day-sub {
+      background: #ecfdf5;
+      color: #047857;
+      border: 1px solid #a7f3d0;
+      padding: 1px 5px;
+      border-radius: 9999px;
+      font-size: 8px;
+    }
+    .dark .sf-stmt-day-col.is-today .sf-stmt-day-sub {
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+    .sf-stmt-day-items {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .sf-stmt-item-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 6px;
+      border-radius: 14px;
+      cursor: pointer;
+      transition: background-color 150ms ease, transform 130ms ease;
+    }
+    .sf-stmt-item-row + .sf-stmt-item-row {
+      border-top: 1px solid rgba(226, 232, 240, 0.72);
+      border-top-left-radius: 0;
+      border-top-right-radius: 0;
+      padding-top: 10px;
+    }
+    .dark .sf-stmt-item-row + .sf-stmt-item-row {
+      border-top-color: rgba(51, 65, 85, 0.6);
+    }
+    .sf-stmt-item-row:hover {
+      background: rgba(16, 185, 129, 0.07);
+    }
+    .sf-stmt-item-row:active {
+      transform: scale(0.99);
+    }
+    .sf-stmt-item-left {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .sf-stmt-item-title {
+      font-size: 13px;
+      font-weight: 800;
+      color: #0f172a;
+      line-height: 1.25;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .dark .sf-stmt-item-title {
+      color: #f8fafc;
+    }
+    .sf-stmt-item-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+    }
+    .sf-stmt-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      font-size: 10px;
+      font-weight: 800;
+      line-height: 1.3;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sf-stmt-pill.tone-in {
+      background: #ecfdf5;
+      color: #047857;
+      border: 1px solid #a7f3d0;
+    }
+    .dark .sf-stmt-pill.tone-in {
+      background: rgba(16, 185, 129, 0.16);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.3);
+    }
+    .sf-stmt-pill.tone-out {
+      background: #fff1f2;
+      color: #be123c;
+      border: 1px solid #fecdd3;
+    }
+    .dark .sf-stmt-pill.tone-out {
+      background: rgba(244, 63, 94, 0.16);
+      color: #fda4af;
+      border-color: rgba(244, 63, 94, 0.3);
+    }
+    .sf-stmt-pill.tone-transfer {
+      background: #f0f9ff;
+      color: #0369a1;
+      border: 1px solid #bae6fd;
+    }
+    .dark .sf-stmt-pill.tone-transfer {
+      background: rgba(14, 165, 233, 0.16);
+      color: #7dd3fc;
+      border-color: rgba(14, 165, 233, 0.3);
+    }
+    .sf-stmt-pill.tone-reversal {
+      background: #fefce8;
+      color: #a16207;
+      border: 1px solid #fde047;
+    }
+    .dark .sf-stmt-pill.tone-reversal {
+      background: rgba(234, 179, 8, 0.16);
+      color: #fde047;
+      border-color: rgba(234, 179, 8, 0.3);
+    }
+    .sf-stmt-subtext {
+      font-size: 10px;
+      font-weight: 700;
+      color: #64748b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 150px;
+    }
+    .dark .sf-stmt-subtext {
+      color: #94a3b8;
+    }
+    .sf-stmt-time {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      font-weight: 700;
+      color: #94a3b8;
+      white-space: nowrap;
+    }
+    .sf-stmt-item-right {
+      flex-shrink: 0;
+      text-align: right;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 2px;
+    }
+    .sf-stmt-amount {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      font-weight: 900;
+      white-space: nowrap;
+      letter-spacing: -0.02em;
+    }
+    .sf-stmt-amount.tone-in { color: #047857; }
+    .dark .sf-stmt-amount.tone-in { color: #34d399; }
+    .sf-stmt-amount.tone-out { color: #be123c; }
+    .dark .sf-stmt-amount.tone-out { color: #fb7185; }
+    .sf-stmt-amount.tone-transfer { color: #0369a1; }
+    .dark .sf-stmt-amount.tone-transfer { color: #38bdf8; }
+  `;
+  document.head.appendChild(style);
+}
+
+// ============================================================================
 // STATEMENT ROW CLICK NAVIGATION & DETAIL MODAL
 // ============================================================================
 
@@ -637,25 +978,11 @@ function parseDisplayedAmount(text: string): number {
   return Number.isFinite(num) ? num : 0;
 }
 
-const MONTH_NAME_MAP: Record<string, string> = {
-  janeiro: '01', enero: '01', january: '01', jan: '01', ene: '01',
-  fevereiro: '02', febrero: '02', february: '02', fev: '02', feb: '02',
-  marco: '03', marzo: '03', march: '03', mar: '03',
-  abril: '04', april: '04', abr: '04', apr: '04',
-  maio: '05', mayo: '05', may: '05', mai: '05',
-  junho: '06', junio: '06', june: '06', jun: '06',
-  julho: '07', julio: '07', july: '07', jul: '07',
-  agosto: '08', august: '08', ago: '08', aug: '08',
-  setembro: '09', septiembre: '09', september: '09', set: '09', sep: '09',
-  outubro: '10', octubre: '10', october: '10', out: '10', oct: '10',
-  novembro: '11', noviembre: '11', november: '11', nov: '11',
-  dezembro: '12', diciembre: '12', december: '12', dez: '12', dic: '12', dec: '12',
-};
-
 function detectCurrentDashboardMonth(): string | null {
   const candidates = document.querySelectorAll('span, h1, h2, h3, button, p');
   for (const el of Array.from(candidates)) {
     if ((el as HTMLElement).closest(`#${DETAIL_OVERLAY_ID}`)) continue;
+    if ((el as HTMLElement).closest(`#${GROUPED_ROOT_ID}`)) continue;
     const raw = (el.textContent || '').trim();
     if (!raw || raw.length > 36) continue;
     const norm = normalizeText(raw);
@@ -772,7 +1099,7 @@ function highlightAndOpenItemByTitle(title: string) {
     );
     for (const el of Array.from(titleEls)) {
       if (el.closest('header, nav, [role="dialog"]')) continue;
-      if (el.closest(`#${DETAIL_OVERLAY_ID}`)) continue;
+      if (el.closest(`#${DETAIL_OVERLAY_ID}`) || el.closest(`#${GROUPED_ROOT_ID}`)) continue;
       const elNorm = normalizeText(el.textContent || '');
       if (!elNorm) continue;
       if (elNorm === targetNorm || (targetNorm.length >= 4 && elNorm.includes(targetNorm))) {
@@ -815,18 +1142,7 @@ function highlightAndOpenItemByTitle(title: string) {
   window.setTimeout(() => tryLocate(0), 140);
 }
 
-function isZeroingAdjustment(adj: CachedAdjustment): boolean {
-  if (adj.actionType === 'zeroed') return true;
-  const dNorm = normalizeText(adj.accountName || '');
-  if (dNorm.startsWith('conta zerada')) return true;
-  return (
-    !adj.actionType &&
-    Number(adj.newBalance) === 0 &&
-    Math.abs(Number(adj.previousBalance || 0)) >= 0.01
-  );
-}
-
-function openAdjustmentDetailModal(adj: CachedAdjustment) {
+function openDeletedMovementModal(adj: CachedAdjustment) {
   closeDetailOverlay();
 
   const overlay = document.createElement('div');
@@ -848,24 +1164,18 @@ function openAdjustmentDetailModal(adj: CachedAdjustment) {
 
   const isIn = adj.amountDelta > 0;
   const sign = isIn ? '+' : '−';
-  const isZeroed = isZeroingAdjustment(adj);
-  const kindTitle = isZeroed
-    ? 'Conta zerada'
-    : adj.actionType === 'account_deleted'
-    ? 'Conta excluída'
-    : adj.actionType === 'account_created'
-    ? 'Nova conta (Saldo inicial)'
-    : adj.actionType === 'deleted'
-    ? adj.sourceKind === 'bill'
-      ? 'Fatura excluída (Estorno)'
-      : adj.sourceKind === 'expense'
-      ? 'Despesa excluída (Estorno)'
-      : 'Receita excluída (Estorno)'
-    : adj.actionType === 'unchecked'
-    ? adj.sourceKind === 'bill'
-      ? 'Pagamento de fatura desmarcado'
-      : 'Recebimento desmarcado'
-    : 'Ajuste manual de saldo';
+  const kindTitle =
+    adj.actionType === 'deleted'
+      ? adj.sourceKind === 'bill'
+        ? 'Fatura excluída (Estorno)'
+        : adj.sourceKind === 'expense'
+        ? 'Despesa excluída (Estorno)'
+        : 'Receita excluída (Estorno)'
+      : adj.actionType === 'unchecked'
+      ? adj.sourceKind === 'bill'
+        ? 'Pagamento de fatura desmarcado'
+        : 'Recebimento desmarcado'
+      : 'Ajuste manual de saldo';
 
   const dateFormatted = adj.date
     ? new Date(`${adj.date}T12:00:00`).toLocaleDateString('pt-BR', {
@@ -893,17 +1203,6 @@ function openAdjustmentDetailModal(adj: CachedAdjustment) {
       ? 'Ver Receitas'
       : 'Ver Contas';
 
-  const currency = adj.currency || 'ARS';
-  const balanceTransitionHtml =
-    adj.previousBalance !== undefined && adj.newBalance !== undefined
-      ? `<div style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-radius:14px;background:#f8fafc;border:1px solid #e2e8f0;font-size:11.5px;font-weight:800;color:#334155;">
-          <span>Saldo da conta:</span>
-          <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
-            ${escapeHtml(formatCurrency(adj.previousBalance, currency))} → <strong style="color:#0f172a;">${escapeHtml(formatCurrency(adj.newBalance, currency))}</strong>
-          </span>
-        </div>`
-      : '';
-
   card.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 20px;background:${
       isIn
@@ -927,37 +1226,31 @@ function openAdjustmentDetailModal(adj: CachedAdjustment) {
       };border:1px solid ${isIn ? '#a7f3d0' : '#fecdd3'};display:flex;align-items:center;justify-content:space-between;gap:10px;">
         <div style="min-width:0;">
           <div style="font-size:13.5px;font-weight:900;color:#0f172a;word-break:break-word;">
-            ${escapeHtml(adj.sourceName || adj.realAccountName || adj.accountName)}
+            ${escapeHtml(adj.sourceName || adj.accountName)}
           </div>
           <div style="font-size:11px;font-weight:700;color:#475569;margin-top:2px;">
             ${escapeHtml(
               [
                 adj.sourceCategory,
                 adj.sourceMonth ? `Mês ref.: ${formatMonthShort(adj.sourceMonth)}` : '',
-                adj.realAccountName && adj.realAccountName !== adj.sourceName
-                  ? adj.realAccountName
-                  : '',
+                adj.realAccountName || '',
               ]
                 .filter(Boolean)
-                .join(' · ') || 'Movimentação de conta'
+                .join(' · ')
             )}
           </div>
         </div>
         <div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:16px;font-weight:900;color:${
           isIn ? '#047857' : '#be123c'
         };white-space:nowrap;">
-          ${sign}${escapeHtml(formatCurrency(Math.abs(adj.amountDelta), currency))}
+          ${sign}${escapeHtml(formatCurrency(Math.abs(adj.amountDelta), adj.currency || 'ARS'))}
         </div>
       </div>
-
-      ${balanceTransitionHtml}
 
       <div style="font-size:11.5px;font-weight:600;color:#64748b;line-height:1.45;">
         Movimentação registrada em <strong>${escapeHtml(dateFormatted)}</strong>.${
           adj.actionType === 'deleted'
             ? ' O lançamento original foi excluído e o saldo da conta foi atualizado automaticamente.'
-            : isZeroed
-            ? ' O saldo desta conta foi zerado manualmente.'
             : ''
         }
       </div>
@@ -998,92 +1291,63 @@ function openAdjustmentDetailModal(adj: CachedAdjustment) {
   document.body.appendChild(overlay);
 }
 
-function findMatchingAdjustment(detailText: string, parsedAmt: number): CachedAdjustment | null {
-  const detailNorm = normalizeText(detailText);
-  return (
-    Array.from(adjustmentsMap.values()).find((adj) => {
-      const sameAmt = Math.abs(Math.abs(adj.amountDelta) - parsedAmt) < 0.05;
-      if (!sameAmt) return false;
-      const adjNameNorm = normalizeText(adj.accountName);
-      const realAccNorm = normalizeText(adj.realAccountName || '');
-      return (
-        !detailNorm ||
-        adjNameNorm.includes(detailNorm.slice(0, 24)) ||
-        detailNorm.includes(adjNameNorm.slice(0, 24)) ||
-        (realAccNorm && detailNorm.includes(realAccNorm))
-      );
-    }) || null
-  );
-}
+async function handleParsedRowClick(item: ParsedStatementRow) {
+  const titleNorm = normalizeText(item.title);
+  const detailNorm = normalizeText(item.detail);
+  const parsedAmt = parseDisplayedAmount(item.amountText);
 
-async function handleStatementRowClick(rowEl: HTMLElement) {
-  const titleEl = rowEl.querySelector<HTMLElement>('p.font-black');
-  const detailEl = rowEl.querySelector<HTMLElement>('p.mt-0\\.5');
-  const amountEl = rowEl.querySelector<HTMLElement>('.font-mono-numbers');
-
-  const titleText = (titleEl?.textContent || '').trim();
-  const detailText = (detailEl?.textContent || '').trim();
-  const amountText = (amountEl?.textContent || '').trim();
-  const parsedAmt = parseDisplayedAmount(amountText);
-  const isIn = amountText.trim().startsWith('+');
-  const isOut = amountText.trim().startsWith('−') || amountText.trim().startsWith('-');
-  const titleNorm = normalizeText(titleText);
-
-  // 1. Adjustment / Zeroed Account / Deletion / Reversal entry
   if (
+    item.kind === 'adjustment' ||
+    item.kind === 'reversal' ||
     titleNorm.includes('ajuste de saldo') ||
-    titleNorm.includes('conta zerada') ||
-    titleNorm.includes('conta excluida') ||
-    titleNorm.includes('nova conta') ||
     titleNorm.includes('exclusao') ||
     titleNorm.includes('estorno')
   ) {
-    const matchedAdj = findMatchingAdjustment(detailText, parsedAmt);
+    const matchedAdj = Array.from(adjustmentsMap.values()).find((adj) => {
+      const sameAmt = Math.abs(Math.abs(adj.amountDelta) - parsedAmt) < 0.05;
+      const sameDetail =
+        detailNorm && normalizeText(adj.accountName).includes(detailNorm.slice(0, 24));
+      return sameAmt && sameDetail;
+    });
     if (matchedAdj) {
-      openAdjustmentDetailModal(matchedAdj);
+      openDeletedMovementModal(matchedAdj);
       return;
     }
     clickBottomNavAccounts();
     return;
   }
 
-  // 2. Transfer between accounts
-  if (titleNorm.includes('transferencia')) {
+  if (item.kind === 'transfer' || titleNorm.includes('transferencia')) {
     clickBottomNavAccounts();
     return;
   }
 
-  // 3. Cofrinho / Saving
-  if (titleNorm.includes('cofrinho') || titleNorm.includes('cofre')) {
+  if (item.kind === 'saving' || titleNorm.includes('cofrinho') || titleNorm.includes('cofre')) {
     clickFinanceTab('savings');
     return;
   }
 
-  // 4. Match Income (Entrada)
-  if (isIn) {
+  if (item.direction === 'in') {
     const matchedIncome = Array.from(incomesMap.values()).find(
       (inc) => normalizeText(inc.name) === titleNorm
     );
     if (matchedIncome) {
+      const matchedStatus = Array.from(statusMap.values()).find(
+        (s) => s.itemType === 'income' && s.itemId === matchedIncome.id && s.isCompleted
+      );
       const targetMonth =
+        matchedStatus?.month ||
         matchedIncome.startMonth ||
         (matchedIncome.expectedDate || '').slice(0, 7) ||
         undefined;
-      const matchedStatus = Array.from(statusMap.values()).find(
-        (s) =>
-          s.itemType === 'income' &&
-          s.itemId === matchedIncome.id &&
-          s.isCompleted
-      );
-      await navigateDashboardToMonth(matchedStatus?.month || targetMonth);
+      await navigateDashboardToMonth(targetMonth);
       clickFinanceTab('incomes');
       highlightAndOpenItemByTitle(matchedIncome.name);
       return;
     }
   }
 
-  // 5. Match Bill vs Expense (Saída)
-  if (isOut) {
+  if (item.direction === 'out') {
     const matchedBill = Array.from(billsMap.values()).find(
       (b) => normalizeText(b.name) === titleNorm
     );
@@ -1126,7 +1390,103 @@ async function handleStatementRowClick(rowEl: HTMLElement) {
   }
 }
 
-function enhanceStatementRowsInDOM() {
+// ============================================================================
+// BUILD DAY-GROUPED STATEMENT VIEW (SISFINZ THEME)
+// ============================================================================
+
+function parseRawStatementRow(row: HTMLElement): ParsedStatementRow | null {
+  const titleEl = row.querySelector<HTMLElement>('p.font-black');
+  const detailEl = row.querySelector<HTMLElement>('p.mt-0\\.5');
+  const dateEl = row.querySelector<HTMLElement>('p.uppercase');
+  const amountEl = row.querySelector<HTMLElement>('.font-mono-numbers');
+
+  if (!titleEl || !amountEl) return null;
+
+  const rawTitle = (titleEl.textContent || '').trim();
+  const detail = (detailEl?.textContent || '').trim();
+  const dateLabel = (dateEl?.textContent || '').trim();
+  const amountText = (amountEl.textContent || '').trim();
+  const dateYMD = parseLocalizedDateToYMD(dateLabel) || formatLocalDateYYYYMMDD(new Date());
+
+  const titleNorm = normalizeText(rawTitle);
+  const detailNorm = normalizeText(detail);
+  const parsedAmt = parseDisplayedAmount(amountText);
+
+  let direction: 'in' | 'out' | 'transfer' = 'out';
+  if (amountText.startsWith('+')) {
+    direction = 'in';
+  } else if (amountText.startsWith('−') || amountText.startsWith('-')) {
+    direction = 'out';
+  } else {
+    direction = 'transfer';
+  }
+
+  let displayTitle = rawTitle;
+  let kind: ParsedStatementRow['kind'] =
+    direction === 'transfer' ? 'transfer' : direction === 'in' ? 'income' : 'expense';
+
+  if (titleNorm === 'ajuste de saldo') {
+    if (detailNorm.startsWith('exclusao de fatura')) {
+      displayTitle = 'Estorno • Fatura excluída';
+      kind = 'reversal';
+    } else if (detailNorm.startsWith('exclusao de despesa')) {
+      displayTitle = 'Estorno • Despesa excluída';
+      kind = 'reversal';
+    } else if (detailNorm.startsWith('exclusao de receita')) {
+      displayTitle = 'Estorno • Receita excluída';
+      kind = 'reversal';
+    } else if (detailNorm.startsWith('estorno de fatura')) {
+      displayTitle = 'Estorno • Fatura desmarcada';
+      kind = 'reversal';
+    } else if (detailNorm.startsWith('estorno de receita')) {
+      displayTitle = 'Estorno • Receita desmarcada';
+      kind = 'reversal';
+    } else {
+      kind = 'adjustment';
+    }
+  } else if (titleNorm.includes('transferencia')) {
+    kind = 'transfer';
+  } else if (titleNorm.includes('cofrinho') || titleNorm.includes('cofre')) {
+    kind = 'saving';
+  }
+
+  // Split "Categoria · Conta" cleanly for the pill + subtle secondary text
+  const parts = detail
+    .split(/\s*·\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  let categoryPill = parts[0] || (direction === 'in' ? 'Entrada' : direction === 'transfer' ? 'Transferência' : 'Saída');
+  let accountMeta = parts.slice(1).join(' · ');
+
+  if (kind === 'reversal') {
+    // e.g. "Exclusão de fatura • Frango (nov 2026) · Efectivo"
+    const cleanPart = parts[0].replace(/^(?:Exclusão|Estorno)\s+de\s+\w+\s*[•·-]\s*/i, '').trim();
+    if (cleanPart) {
+      displayTitle = cleanPart;
+    }
+    categoryPill =
+      detailNorm.startsWith('exclusao') ? 'Estorno (Excluído)' : 'Estorno (Desmarcado)';
+    accountMeta = parts.slice(1).join(' · ');
+  }
+
+  const timeHHMM = resolveTimeForRow(titleNorm, detailNorm, dateYMD, parsedAmt, direction);
+
+  return {
+    title: rawTitle,
+    displayTitle,
+    detail,
+    categoryPill,
+    accountMeta,
+    dateLabel,
+    dateYMD,
+    timeHHMM,
+    amountText,
+    direction,
+    kind,
+  };
+}
+
+function renderGroupedStatementInDOM() {
   if (typeof document === 'undefined') return;
 
   const headings = document.querySelectorAll<HTMLHeadingElement>('h3');
@@ -1140,76 +1500,163 @@ function enhanceStatementRowsInDOM() {
   }
   if (!statementSection) return;
 
-  const rows = statementSection.querySelectorAll<HTMLElement>(
-    'div.flex.items-center.gap-3.rounded-2xl'
+  const rawList = statementSection.querySelector<HTMLElement>(':scope > div.space-y-2');
+  const existingGrouped = statementSection.querySelector<HTMLElement>(`#${GROUPED_ROOT_ID}`);
+
+  if (!rawList) {
+    if (existingGrouped) existingGrouped.remove();
+    return;
+  }
+
+  const rawRows = Array.from(
+    rawList.querySelectorAll<HTMLElement>(':scope > div.flex.items-center.gap-3.rounded-2xl')
   );
 
-  for (const row of Array.from(rows)) {
-    const titleEl = row.querySelector<HTMLElement>('p.font-black');
-    const detailEl = row.querySelector<HTMLElement>('p.mt-0\\.5');
-    const amountEl = row.querySelector<HTMLElement>('.font-mono-numbers');
+  if (rawRows.length === 0) {
+    rawList.style.display = '';
+    if (existingGrouped) existingGrouped.remove();
+    return;
+  }
 
-    if (titleEl && detailEl) {
-      const tNorm = normalizeText(titleEl.textContent || '');
-      const dText = (detailEl.textContent || '').trim();
-      const dNorm = normalizeText(dText);
-      const parsedAmt = parseDisplayedAmount(amountEl?.textContent || '');
+  injectGroupedStatementStyles();
 
-      if (tNorm === 'ajuste de saldo') {
-        const matchedAdj = findMatchingAdjustment(dText, parsedAmt);
-        if (dNorm.startsWith('exclusao de fatura')) {
-          titleEl.textContent = 'Estorno • Fatura excluída';
-        } else if (dNorm.startsWith('exclusao de despesa')) {
-          titleEl.textContent = 'Estorno • Despesa excluída';
-        } else if (dNorm.startsWith('exclusao de receita')) {
-          titleEl.textContent = 'Estorno • Receita excluída';
-        } else if (dNorm.startsWith('estorno de fatura')) {
-          titleEl.textContent = 'Estorno • Fatura desmarcada';
-        } else if (dNorm.startsWith('estorno de receita')) {
-          titleEl.textContent = 'Estorno • Receita desmarcada';
-        } else if (
-          dNorm.startsWith('conta zerada') ||
-          (matchedAdj && isZeroingAdjustment(matchedAdj))
-        ) {
-          titleEl.textContent = 'Conta zerada';
-        } else if (
-          dNorm.startsWith('conta excluida') ||
-          matchedAdj?.actionType === 'account_deleted'
-        ) {
-          titleEl.textContent = 'Conta excluída';
-        } else if (
-          dNorm.startsWith('nova conta') ||
-          matchedAdj?.actionType === 'account_created'
-        ) {
-          titleEl.textContent = 'Nova conta • Saldo inicial';
+  const parsedItems: ParsedStatementRow[] = [];
+  for (const row of rawRows) {
+    const parsed = parseRawStatementRow(row);
+    if (parsed) parsedItems.push(parsed);
+  }
+
+  const lang = detectLocaleLang();
+  const sig = `${lang}|${parsedItems
+    .map((p) => `${p.dateYMD}|${p.timeHHMM}|${p.displayTitle}|${p.categoryPill}|${p.amountText}`)
+    .join('||')}`;
+
+  // Hide React's flat list without mutating/reparenting its nodes
+  rawList.style.display = 'none';
+
+  let groupedRoot = existingGrouped;
+  if (groupedRoot && groupedRoot.dataset.sfRenderSig === sig) {
+    return;
+  }
+
+  if (!groupedRoot) {
+    groupedRoot = document.createElement('div');
+    groupedRoot.id = GROUPED_ROOT_ID;
+    statementSection.appendChild(groupedRoot);
+  }
+  groupedRoot.dataset.sfRenderSig = sig;
+
+  // Group items by Month (YYYY-MM) -> Day (YYYY-MM-DD), preserving chronological descending order
+  const monthBuckets = new Map<string, Map<string, ParsedStatementRow[]>>();
+  for (const item of parsedItems) {
+    const monthKey = item.dateYMD.slice(0, 7);
+    if (!monthBuckets.has(monthKey)) {
+      monthBuckets.set(monthKey, new Map());
+    }
+    const dayMap = monthBuckets.get(monthKey)!;
+    if (!dayMap.has(item.dateYMD)) {
+      dayMap.set(item.dateYMD, []);
+    }
+    dayMap.get(item.dateYMD)!.push(item);
+  }
+
+  // Sort items within the same day by time descending when timestamps exist
+  for (const dayMap of monthBuckets.values()) {
+    for (const list of dayMap.values()) {
+      list.sort((a, b) => (b.timeHHMM || '').localeCompare(a.timeHHMM || ''));
+    }
+  }
+
+  groupedRoot.innerHTML = '';
+
+  for (const [monthKey, dayMap] of monthBuckets.entries()) {
+    const monthGroup = document.createElement('div');
+    monthGroup.className = 'sf-stmt-month-group';
+
+    const monthHeader = document.createElement('div');
+    monthHeader.className = 'sf-stmt-month-header';
+    monthHeader.innerHTML = `
+      <span class="sf-stmt-month-label">${escapeHtml(formatMonthBanner(monthKey, lang))}</span>
+      <span class="sf-stmt-month-line"></span>
+    `;
+    monthGroup.appendChild(monthHeader);
+
+    for (const [dayYMD, dayItems] of dayMap.entries()) {
+      const dayMeta = getDayColumnMeta(dayYMD, lang);
+      const dayBlock = document.createElement('div');
+      dayBlock.className = 'sf-stmt-day-block';
+
+      const dayCol = document.createElement('div');
+      dayCol.className = `sf-stmt-day-col${dayMeta.isToday ? ' is-today' : ''}`;
+      dayCol.innerHTML = `
+        <span class="sf-stmt-day-num">${escapeHtml(dayMeta.dayNum)}</span>
+        <span class="sf-stmt-day-sub">${escapeHtml(dayMeta.subLabel)}</span>
+      `;
+      dayBlock.appendChild(dayCol);
+
+      const itemsCol = document.createElement('div');
+      itemsCol.className = 'sf-stmt-day-items';
+
+      for (const item of dayItems) {
+        const pillTone =
+          item.kind === 'reversal'
+            ? 'tone-reversal'
+            : item.direction === 'transfer'
+            ? 'tone-transfer'
+            : item.direction === 'in'
+            ? 'tone-in'
+            : 'tone-out';
+
+        const amountTone =
+          item.direction === 'transfer'
+            ? 'tone-transfer'
+            : item.direction === 'in'
+            ? 'tone-in'
+            : 'tone-out';
+
+        const rowEl = document.createElement('div');
+        rowEl.className = 'sf-stmt-item-row';
+        rowEl.setAttribute('role', 'button');
+        rowEl.setAttribute('tabindex', '0');
+
+        const metaParts: string[] = [
+          `<span class="sf-stmt-pill ${pillTone}">${getKindSvgIcon(item.kind, item.direction)}<span>${escapeHtml(item.categoryPill)}</span></span>`,
+        ];
+        if (item.accountMeta) {
+          metaParts.push(`<span class="sf-stmt-subtext">${escapeHtml(item.accountMeta)}</span>`);
         }
+        if (item.timeHHMM) {
+          metaParts.push(`<span class="sf-stmt-time">· ${escapeHtml(item.timeHHMM)}</span>`);
+        }
+
+        rowEl.innerHTML = `
+          <div class="sf-stmt-item-left">
+            <div class="sf-stmt-item-title">${escapeHtml(item.displayTitle)}</div>
+            <div class="sf-stmt-item-meta">${metaParts.join('')}</div>
+          </div>
+          <div class="sf-stmt-item-right">
+            <span class="sf-stmt-amount ${amountTone}">${escapeHtml(item.amountText)}</span>
+          </div>
+        `;
+
+        rowEl.addEventListener('click', () => {
+          void handleParsedRowClick(item);
+        });
+        rowEl.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            void handleParsedRowClick(item);
+          }
+        });
+
+        itemsCol.appendChild(rowEl);
       }
+
+      dayBlock.appendChild(itemsCol);
+      monthGroup.appendChild(dayBlock);
     }
 
-    if (row.getAttribute(BOUND_ROW_ATTR) === '1') continue;
-    row.setAttribute(BOUND_ROW_ATTR, '1');
-    row.style.cursor = 'pointer';
-    row.style.transition =
-      'transform 160ms ease, border-color 160ms ease, background-color 160ms ease';
-    row.setAttribute('role', 'button');
-    row.setAttribute('tabindex', '0');
-
-    row.addEventListener('pointerenter', () => {
-      row.style.borderColor = '#6ee7b7';
-    });
-    row.addEventListener('pointerleave', () => {
-      row.style.borderColor = '';
-    });
-    row.addEventListener('click', (e) => {
-      if ((e.target as HTMLElement)?.closest('button, a')) return;
-      void handleStatementRowClick(row);
-    });
-    row.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        void handleStatementRowClick(row);
-      }
-    });
+    groupedRoot.appendChild(monthGroup);
   }
 }
 
@@ -1228,76 +1675,34 @@ function clearListeners() {
   expensesMap.clear();
   statusMap.clear();
   adjustmentsMap.clear();
-  recentExplainedDeltas.length = 0;
+  transfersMap.clear();
   seededAccounts = false;
   seededBills = false;
   seededIncomes = false;
   seededExpenses = false;
   seededStatuses = false;
-  seededTransfers = false;
-  seededSavingsTx = false;
 }
 
 function attachListenersForUser(uid: string) {
   clearListeners();
   currentUid = uid;
 
-  // 1. Accounts (detects zeroing, manual balance edits, account deletions, and new accounts with balance)
+  // 1. Accounts
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'accounts'),
       (snap) => {
-        if (!seededAccounts) {
-          snap.forEach((d) => {
-            const data = d.data() as any;
-            accountsMap.set(d.id, {
-              id: d.id,
-              name: String(data.name || ''),
-              currency: (data.currency || 'ARS') as CurrencyCode,
-              currentBalance: Number(data.currentBalance ?? data.initialBalance ?? 0) || 0,
-            });
+        accountsMap.clear();
+        snap.forEach((d) => {
+          const data = d.data() as any;
+          accountsMap.set(d.id, {
+            id: d.id,
+            name: String(data.name || ''),
+            currency: (data.currency || 'ARS') as CurrencyCode,
+            currentBalance: Number(data.currentBalance ?? data.initialBalance ?? 0) || 0,
           });
-          seededAccounts = true;
-          return;
-        }
-
-        for (const change of snap.docChanges()) {
-          const id = change.doc.id;
-          const prev = accountsMap.get(id);
-          if (change.type === 'removed') {
-            accountsMap.delete(id);
-            if (prev && Math.abs(prev.currentBalance) >= 0.01) {
-              void recordDirectAccountMovementInStatement({
-                dedupKey: `acc_del_${id}`,
-                actionType: 'account_deleted',
-                account: prev,
-                previousBalance: prev.currentBalance,
-                newBalance: 0,
-              });
-            }
-          } else {
-            const data = change.doc.data() as any;
-            const next: CachedAccount = {
-              id,
-              name: String(data.name || ''),
-              currency: (data.currency || 'ARS') as CurrencyCode,
-              currentBalance: Number(data.currentBalance ?? data.initialBalance ?? 0) || 0,
-            };
-            accountsMap.set(id, next);
-
-            if (change.type === 'added' && Math.abs(next.currentBalance) >= 0.01) {
-              void recordDirectAccountMovementInStatement({
-                dedupKey: `acc_add_${id}`,
-                actionType: 'account_created',
-                account: next,
-                previousBalance: 0,
-                newBalance: next.currentBalance,
-              });
-            } else if (change.type === 'modified' && prev) {
-              handleDirectAccountBalanceChange(prev, next);
-            }
-          }
-        }
+        });
+        seededAccounts = true;
       },
       () => {}
     )
@@ -1312,50 +1717,28 @@ function attachListenersForUser(uid: string) {
         snap.forEach((d) => {
           adjustmentsMap.set(d.id, { ...(d.data() as any), id: d.id });
         });
-        enhanceStatementRowsInDOM();
+        renderGroupedStatementInDOM();
       },
       () => {}
     )
   );
 
-  // 3. Transfers (mark deltas explained so transfer balance updates never trigger manual adjustment fallback)
+  // 3. Transfers (for timestamps)
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'account_transfers'),
       (snap) => {
-        if (!seededTransfers) {
-          seededTransfers = true;
-          return;
-        }
-        for (const change of snap.docChanges()) {
-          const data = change.doc.data() as any;
-          if (data?.amount) noteExplainedDelta(Number(data.amount));
-        }
+        transfersMap.clear();
+        snap.forEach((d) => {
+          transfersMap.set(d.id, { ...(d.data() as any), id: d.id });
+        });
+        renderGroupedStatementInDOM();
       },
       () => {}
     )
   );
 
-  // 4. Saving Transactions (mark deltas explained)
-  unsubs.push(
-    onSnapshot(
-      collection(db, 'users', uid, 'saving_transactions'),
-      (snap) => {
-        if (!seededSavingsTx) {
-          seededSavingsTx = true;
-          return;
-        }
-        for (const change of snap.docChanges()) {
-          const data = change.doc.data() as any;
-          const amt = Number(data?.baseAmountARS ?? data?.amount ?? 0);
-          if (amt) noteExplainedDelta(amt);
-        }
-      },
-      () => {}
-    )
-  );
-
-  // 5. Monthly Status
+  // 4. Monthly Status
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'monthly_status'),
@@ -1365,6 +1748,7 @@ function attachListenersForUser(uid: string) {
             statusMap.set(d.id, { ...(d.data() as any), id: d.id });
           });
           seededStatuses = true;
+          renderGroupedStatementInDOM();
           return;
         }
 
@@ -1373,33 +1757,24 @@ function attachListenersForUser(uid: string) {
           const prev = statusMap.get(id);
           if (change.type === 'removed') {
             statusMap.delete(id);
-            if (prev?.amount) noteExplainedDelta(prev.amount);
             if (prev && prev.isCompleted) {
               handleStatusReverted(prev, true);
             }
           } else {
             const next: CachedStatus = { ...(change.doc.data() as any), id };
             statusMap.set(id, next);
-            if (next.amount) {
-              noteExplainedDelta(next.amount);
-            } else if (next.itemType === 'bill') {
-              const b = billsMap.get(next.itemId);
-              if (b) noteExplainedDelta(Number(b.exceptions?.[next.month]?.amount ?? b.amount));
-            } else if (next.itemType === 'income') {
-              const inc = incomesMap.get(next.itemId);
-              if (inc) noteExplainedDelta(Number(inc.exceptions?.[next.month]?.amount ?? inc.amount));
-            }
             if (change.type === 'modified' && prev?.isCompleted && !next.isCompleted) {
               handleStatusReverted(prev, false);
             }
           }
         }
+        renderGroupedStatementInDOM();
       },
       () => {}
     )
   );
 
-  // 6. Bills
+  // 5. Bills
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'bills'),
@@ -1433,7 +1808,7 @@ function attachListenersForUser(uid: string) {
     )
   );
 
-  // 7. Incomes
+  // 6. Incomes
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'incomes'),
@@ -1467,7 +1842,7 @@ function attachListenersForUser(uid: string) {
     )
   );
 
-  // 8. Expenses
+  // 7. Expenses
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'expenses'),
@@ -1477,6 +1852,7 @@ function attachListenersForUser(uid: string) {
             expensesMap.set(d.id, { ...(d.data() as any), id: d.id });
           });
           seededExpenses = true;
+          renderGroupedStatementInDOM();
           return;
         }
 
@@ -1485,19 +1861,14 @@ function attachListenersForUser(uid: string) {
           const prev = expensesMap.get(id);
           if (change.type === 'removed') {
             expensesMap.delete(id);
-            if (prev?.amount) noteExplainedDelta(prev.amount);
             if (prev && seededAccounts) {
               handleExpenseRemoved(prev);
             }
           } else {
-            const next: CachedExpense = { ...(change.doc.data() as any), id };
-            expensesMap.set(id, next);
-            if (next.amount) noteExplainedDelta(next.amount);
-            if (prev?.amount && Math.abs(next.amount - prev.amount) >= 0.01) {
-              noteExplainedDelta(next.amount - prev.amount);
-            }
+            expensesMap.set(id, { ...(change.doc.data() as any), id });
           }
         }
+        renderGroupedStatementInDOM();
       },
       () => {}
     )
@@ -1528,12 +1899,12 @@ export function initStatementActivityEnhancer() {
     if (rafId !== null) return;
     rafId = window.requestAnimationFrame(() => {
       rafId = null;
-      enhanceStatementRowsInDOM();
+      renderGroupedStatementInDOM();
     });
   };
 
   const observer = new MutationObserver(scheduleEnhance);
   observer.observe(document.body, { childList: true, subtree: true });
 
-  window.setTimeout(enhanceStatementRowsInDOM, 300);
+  window.setTimeout(renderGroupedStatementInDOM, 300);
 }
