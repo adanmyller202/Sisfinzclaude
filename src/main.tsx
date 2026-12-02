@@ -8,12 +8,14 @@ import { initTabBarAutoScroll } from './utils/tabBarAutoScroll.ts';
 import { initColorTheme } from './utils/colorTheme.ts';
 import { initSalaryIncomeSyncPrompt } from './utils/salaryIncomeSyncPrompt.ts';
 import { initPunchObservationPill } from './utils/punchObservationPill.tsx';
+import { initStatementActivityEnhancer } from './utils/statementActivityEnhancer.ts';
 import './index.css';
 
 initColorTheme();
 initTabBarAutoScroll();
 initSalaryIncomeSyncPrompt();
 initPunchObservationPill();
+initStatementActivityEnhancer();
 
 // Register PWA service worker with automatic update detection
 const updateSW = registerSW({
