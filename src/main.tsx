@@ -11,6 +11,7 @@ import { initSalaryIncomeSyncPrompt } from './utils/salaryIncomeSyncPrompt.ts';
 import { initPunchObservationPill } from './utils/punchObservationPill.tsx';
 import { initStatementActivityEnhancer } from './utils/statementActivityEnhancer.ts';
 import './index.css';
+import './styles/ui-fixes.css';
 
 initColorTheme();
 initTabBarAutoScroll();
