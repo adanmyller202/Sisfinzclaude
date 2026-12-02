@@ -12,11 +12,13 @@ import {
   Calendar,
   MessageSquarePlus,
   FileText,
+  AlertTriangle,
 } from 'lucide-react';
 import { LanguageCode } from '../../types';
 import { ActiveShiftState, DaySchedule, ShiftPartKey } from '../../types/labor';
 import {
   calculateShiftPartMinutes,
+  formatLocalDateYYYYMMDD,
   formatLocalTimeHHMM,
   formatMinutesAsHours,
 } from '../../utils/laborCalculations';
@@ -36,6 +38,12 @@ interface HoldToPunchButtonProps {
   onStartShift: (part?: ShiftPartKey, note?: string) => Promise<void> | void;
   onEndShift: (note?: string) => Promise<void> | void;
   onOpenManualEntry: () => void;
+}
+
+function formatDateBRFull(yyyyMmDd?: string): string {
+  if (!yyyyMmDd || !/^\d{4}-\d{2}-\d{2}$/.test(yyyyMmDd)) return yyyyMmDd || '';
+  const [y, m, d] = yyyyMmDd.split('-');
+  return `${d}/${m}/${y}`;
 }
 
 function playPunchTone(type: 'start' | 'end' | 'franco') {
@@ -91,11 +99,23 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
     part?: ShiftPartKey;
     isFrancoExtra?: boolean;
     timeLabel: string;
+    dateLabel: string;
     withNote: boolean;
   } | null>(null);
   const [observationText, setObservationText] = useState('');
 
+  const todayStr = formatLocalDateYYYYMMDD(new Date());
+  const todayFormatted = formatDateBRFull(todayStr);
+
   const isRunning = Boolean(activeShift);
+  const activeShiftDateStr = activeShift?.startDate || todayStr;
+  const activeShiftDateFormatted = formatDateBRFull(activeShiftDateStr);
+  const isStalePreviousDayShift = Boolean(
+    activeShift && activeShift.startDate && activeShift.startDate !== todayStr
+  );
+
+  const dayWord = language === 'es' ? 'Día' : language === 'en' ? 'Day' : 'Dia';
+
   const isFrancoToday = Boolean(!todaySchedule.isUnset && todaySchedule.isOff);
   const isSplitToday = Boolean(
     !todaySchedule.isUnset &&
@@ -116,12 +136,14 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
     withNote = false
   ) => {
     const nowTime = formatLocalTimeHHMM(new Date());
+    const dateLabel = action === 'end' ? activeShiftDateFormatted : todayFormatted;
     setObservationText('');
     setConfirmPrompt({
       action,
       part,
       isFrancoExtra,
       timeLabel: nowTime,
+      dateLabel,
       withNote,
     });
   };
@@ -182,7 +204,7 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
       ? ' (1º turno)'
       : activeShift?.shiftPart === 2
       ? ' (2º turno)'
-      : isFrancoToday
+      : isFrancoToday && !isStalePreviousDayShift
       ? language === 'es'
         ? ' (Turno extra en franco)'
         : language === 'en'
@@ -205,23 +227,29 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
   return (
     <div
       className={`relative flex flex-col items-center justify-center rounded-[2rem] border px-5 py-6 shadow-sm overflow-hidden select-none transition-colors duration-300 ${
-        isFrancoToday && !isRunning
+        isStalePreviousDayShift
+          ? 'border-amber-300 bg-gradient-to-b from-amber-50/75 via-white to-rose-50/35'
+          : isFrancoToday && !isRunning
           ? 'border-purple-200/90 bg-gradient-to-b from-purple-50/75 via-white to-purple-50/35'
           : 'border-emerald-200/80 bg-gradient-to-b from-white via-emerald-50/40 to-white'
       }`}
       style={{ WebkitUserSelect: 'none', userSelect: 'none', WebkitTapHighlightColor: 'transparent' }}
     >
-      {/* Top Status Pill */}
+      {/* Top Status Pill with explicit Date */}
       <div
-        className={`relative z-10 mb-3 flex items-center gap-2 rounded-full border px-3.5 py-1.5 shadow-2xs transition-colors ${
-          isFrancoToday && !isRunning
+        className={`relative z-10 mb-3 flex flex-wrap items-center justify-center gap-1.5 rounded-full border px-3.5 py-1.5 shadow-2xs transition-colors text-center ${
+          isStalePreviousDayShift
+            ? 'border-amber-300 bg-amber-50'
+            : isFrancoToday && !isRunning
             ? 'border-purple-200/90 bg-purple-50/90'
             : 'border-slate-200/80 bg-white/90'
         }`}
       >
         <span
-          className={`h-2 w-2 rounded-full ${
-            isRunning
+          className={`h-2 w-2 rounded-full shrink-0 ${
+            isStalePreviousDayShift
+              ? 'bg-amber-500 animate-ping'
+              : isRunning
               ? 'bg-rose-500 animate-ping'
               : todaySchedule.isUnset
               ? 'bg-slate-400'
@@ -232,16 +260,32 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
         />
         <span
           className={`text-[11px] font-black tracking-wide ${
-            isFrancoToday && !isRunning ? 'text-purple-900' : 'text-slate-700'
+            isStalePreviousDayShift
+              ? 'text-amber-950'
+              : isFrancoToday && !isRunning
+              ? 'text-purple-900'
+              : 'text-slate-700'
           }`}
         >
           {isRunning
-            ? `${language === 'es' ? 'Entrada marcada' : 'Entrada marcada'}${activePartLabel} às ${activeShift?.startTime}`
+            ? `${language === 'es' ? 'Entrada marcada' : 'Entrada marcada'}${activePartLabel} • ${dayWord} ${activeShiftDateFormatted} às ${activeShift?.startTime}`
             : todaySchedule.isUnset || isFrancoToday
-            ? scheduleSummary
-            : `${language === 'es' ? 'Turno hoy' : 'Turno hoje'}: ${scheduleSummary}`}
+            ? `${dayWord} ${todayFormatted} • ${scheduleSummary}`
+            : `${language === 'es' ? 'Turno hoy' : 'Turno hoje'} (${todayFormatted}): ${scheduleSummary}`}
         </span>
       </div>
+
+      {/* Warning banner when active shift was left open from a previous day */}
+      {isStalePreviousDayShift && (
+        <div className="relative z-10 mb-3 flex items-start gap-2 rounded-2xl border border-amber-300 bg-amber-50/95 px-3.5 py-2 text-left text-[11px] font-bold text-amber-950 max-w-xs">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <span>
+            {language === 'es'
+              ? `Este turno quedó abierto del ${activeShiftDateFormatted}. Si olvidaste marcar salida, usa "Lançar / ajustar turno manual" o corrige la hora en Registros.`
+              : `Este ponto ficou aberto desde ${activeShiftDateFormatted}. Se você esqueceu de marcar a saída naquele dia, ajuste o horário real em "Lançar / ajustar turno manual" ou em Registros após encerrar.`}
+          </span>
+        </div>
+      )}
 
       {/* Active Shift Entry Observation Preview Pill */}
       {isRunning && activeEntryNote && (
@@ -253,7 +297,7 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
 
       {/* Circular Button(s) / Franco Interactive Medallion */}
       {isRunning ? (
-        <div className="relative flex h-[164px] w-[164px] items-center justify-center">
+        <div className="relative flex h-[176px] w-[176px] items-center justify-center">
           <AnimatePresence>
             {rippleKey > 0 && !reduceMotion && (
               <motion.span
@@ -272,15 +316,15 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
             whileHover={{ scale: 1.03 }}
             whileTap={{ scale: 0.94 }}
             onClick={() => openConfirmFor('end', activeShift?.shiftPart, isFrancoToday, false)}
-            className="relative z-10 flex h-[136px] w-[136px] flex-col items-center justify-center rounded-full bg-gradient-to-br from-rose-500 via-rose-600 to-red-600 text-white shadow-xl shadow-rose-600/30 cursor-pointer outline-none focus-visible:ring-4 focus-visible:ring-rose-300 px-2 text-center"
+            className="relative z-10 flex h-[150px] w-[150px] flex-col items-center justify-center rounded-full bg-gradient-to-br from-rose-500 via-rose-600 to-red-600 text-white shadow-xl shadow-rose-600/30 cursor-pointer outline-none focus-visible:ring-4 focus-visible:ring-rose-300 px-3 text-center"
           >
-            <LogOut className="mb-1 h-6 w-6" />
+            <LogOut className="mb-1 h-5 w-5" />
             <span className="text-[11px] font-black uppercase tracking-wider leading-tight">
               {activeShift?.shiftPart === 1
                 ? 'Marcar Saída 1º Turno'
                 : activeShift?.shiftPart === 2
                 ? 'Marcar Saída 2º Turno'
-                : isFrancoToday
+                : isFrancoToday && !isStalePreviousDayShift
                 ? language === 'es'
                   ? 'Salir Turno Extra'
                   : 'Encerrar Turno Extra'
@@ -288,7 +332,10 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
                 ? 'Marcar Salida'
                 : 'Marcar Saída'}
             </span>
-            <span className="mt-0.5 text-[9.5px] font-bold opacity-85">
+            <span className="mt-1 rounded-full bg-white/20 px-2 py-0.5 font-mono text-[9.5px] font-black tracking-tight text-white">
+              {dayWord} {activeShiftDateFormatted}
+            </span>
+            <span className="mt-0.5 text-[9px] font-bold opacity-85">
               {language === 'es' ? 'Toca para salir' : 'Toque para sair'}
             </span>
           </motion.button>
@@ -349,9 +396,9 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
               }
               transition={{ duration: 0.45 }}
               onClick={handleFrancoMedallionTap}
-              className="relative z-10 flex h-[140px] w-[140px] flex-col items-center justify-center rounded-full bg-gradient-to-br from-purple-600 via-violet-600 to-indigo-600 text-white shadow-xl shadow-purple-600/25 cursor-pointer outline-none focus-visible:ring-4 focus-visible:ring-purple-300 px-3 text-center"
+              className="relative z-10 flex h-[144px] w-[144px] flex-col items-center justify-center rounded-full bg-gradient-to-br from-purple-600 via-violet-600 to-indigo-600 text-white shadow-xl shadow-purple-600/25 cursor-pointer outline-none focus-visible:ring-4 focus-visible:ring-purple-300 px-3 text-center"
             >
-              <Coffee className="mb-1.5 h-7 w-7 text-purple-100" />
+              <Coffee className="mb-1 h-6 w-6 text-purple-100" />
               <span className="text-xs font-black uppercase tracking-widest leading-tight">
                 {language === 'es'
                   ? 'Día de Franco'
@@ -359,7 +406,10 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
                   ? 'Day Off'
                   : 'Dia de Franco'}
               </span>
-              <span className="mt-1 text-[10px] font-bold text-purple-100/95">
+              <span className="mt-1 rounded-full bg-white/20 px-2 py-0.5 font-mono text-[9.5px] font-black text-white">
+                {dayWord} {todayFormatted}
+              </span>
+              <span className="mt-0.5 text-[9.5px] font-bold text-purple-100/95">
                 {language === 'es'
                   ? '¡Buen descanso!'
                   : language === 'en'
@@ -411,10 +461,10 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
                   >
                     <LogIn className="h-3.5 w-3.5" />
                     {language === 'es'
-                      ? 'Sí, iniciar turno extra ahora'
+                      ? `Sí, iniciar turno extra (${todayFormatted})`
                       : language === 'en'
-                      ? 'Yes, start extra shift now'
-                      : 'Sim, iniciar turno extra agora'}
+                      ? `Yes, start extra shift (${todayFormatted})`
+                      : `Sim, iniciar turno extra (${todayFormatted})`}
                   </button>
                 </div>
               </motion.div>
@@ -429,21 +479,24 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
             whileHover={{ scale: 1.03 }}
             whileTap={{ scale: 0.94 }}
             onClick={() => openConfirmFor('start', 1, false, false)}
-            className={`relative flex h-[126px] w-[126px] flex-col items-center justify-center rounded-full text-white shadow-lg cursor-pointer outline-none px-2 text-center ${
+            className={`relative flex h-[138px] w-[138px] flex-col items-center justify-center rounded-full text-white shadow-lg cursor-pointer outline-none px-2.5 text-center ${
               hasPart1Shift
                 ? 'bg-gradient-to-br from-emerald-700 to-teal-700 opacity-85'
                 : 'bg-gradient-to-br from-emerald-500 via-emerald-600 to-teal-600 shadow-emerald-600/30'
             }`}
           >
             {hasPart1Shift ? (
-              <CheckCircle2 className="mb-1 h-5 w-5 text-emerald-200" />
+              <CheckCircle2 className="mb-0.5 h-5 w-5 text-emerald-200" />
             ) : (
-              <LogIn className="mb-1 h-5 w-5" />
+              <LogIn className="mb-0.5 h-5 w-5" />
             )}
             <span className="text-[10.5px] font-black uppercase tracking-wider leading-tight">
               Marcar Entrada 1º Turno
             </span>
-            <span className="mt-0.5 font-mono text-[9.5px] font-bold opacity-90">
+            <span className="mt-1 rounded-full bg-white/20 px-2 py-0.5 font-mono text-[9px] font-black text-white">
+              {dayWord} {todayFormatted}
+            </span>
+            <span className="mt-0.5 font-mono text-[9px] font-bold opacity-90">
               {todaySchedule.startTime} ({formatMinutesAsHours(part1Mins)})
             </span>
           </motion.button>
@@ -454,27 +507,30 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
             whileHover={{ scale: 1.03 }}
             whileTap={{ scale: 0.94 }}
             onClick={() => openConfirmFor('start', 2, false, false)}
-            className={`relative flex h-[126px] w-[126px] flex-col items-center justify-center rounded-full text-white shadow-lg cursor-pointer outline-none px-2 text-center ${
+            className={`relative flex h-[138px] w-[138px] flex-col items-center justify-center rounded-full text-white shadow-lg cursor-pointer outline-none px-2.5 text-center ${
               hasPart2Shift
                 ? 'bg-gradient-to-br from-indigo-700 to-blue-800 opacity-85'
                 : 'bg-gradient-to-br from-indigo-500 via-indigo-600 to-blue-600 shadow-indigo-600/30'
             }`}
           >
             {hasPart2Shift ? (
-              <CheckCircle2 className="mb-1 h-5 w-5 text-indigo-200" />
+              <CheckCircle2 className="mb-0.5 h-5 w-5 text-indigo-200" />
             ) : (
-              <LogIn className="mb-1 h-5 w-5" />
+              <LogIn className="mb-0.5 h-5 w-5" />
             )}
             <span className="text-[10.5px] font-black uppercase tracking-wider leading-tight">
               Marcar Entrada 2º Turno
             </span>
-            <span className="mt-0.5 font-mono text-[9.5px] font-bold opacity-90">
+            <span className="mt-1 rounded-full bg-white/20 px-2 py-0.5 font-mono text-[9px] font-black text-white">
+              {dayWord} {todayFormatted}
+            </span>
+            <span className="mt-0.5 font-mono text-[9px] font-bold opacity-90">
               {todaySchedule.splitStartTime} ({formatMinutesAsHours(part2Mins)})
             </span>
           </motion.button>
         </div>
       ) : (
-        <div className="relative flex h-[164px] w-[164px] items-center justify-center">
+        <div className="relative flex h-[176px] w-[176px] items-center justify-center">
           <AnimatePresence>
             {rippleKey > 0 && !reduceMotion && (
               <motion.span
@@ -493,13 +549,16 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
             whileHover={{ scale: 1.03 }}
             whileTap={{ scale: 0.94 }}
             onClick={() => openConfirmFor('start', undefined, false, false)}
-            className="relative z-10 flex h-[136px] w-[136px] flex-col items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 via-emerald-600 to-teal-600 text-white shadow-xl shadow-emerald-600/30 cursor-pointer outline-none focus-visible:ring-4 focus-visible:ring-emerald-300"
+            className="relative z-10 flex h-[150px] w-[150px] flex-col items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 via-emerald-600 to-teal-600 text-white shadow-xl shadow-emerald-600/30 cursor-pointer outline-none focus-visible:ring-4 focus-visible:ring-emerald-300 px-3 text-center"
           >
-            <LogIn className="mb-1 h-6 w-6" />
-            <span className="text-xs font-black uppercase tracking-wider">
+            <LogIn className="mb-1 h-5 w-5" />
+            <span className="text-xs font-black uppercase tracking-wider leading-tight">
               {language === 'es' ? 'Marcar Entrada' : 'Marcar Entrada'}
             </span>
-            <span className="mt-0.5 text-[10px] font-bold opacity-85">
+            <span className="mt-1 rounded-full bg-white/20 px-2 py-0.5 font-mono text-[9.5px] font-black tracking-tight text-white">
+              {dayWord} {todayFormatted}
+            </span>
+            <span className="mt-0.5 text-[9px] font-bold opacity-85">
               {language === 'es' ? 'Toca para ingresar' : 'Toque para ingressar'}
             </span>
           </motion.button>
@@ -559,7 +618,7 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
         </button>
       </div>
 
-      {/* Confirmation Modal (with optional or pre-opened Observation textarea) */}
+      {/* Confirmation Modal (with explicit Date + optional or pre-opened Observation textarea) */}
       <AnimatePresence>
         {confirmPrompt && (
           <div className="fixed inset-0 z-[85] flex items-center justify-center p-4">
@@ -594,27 +653,41 @@ export const HoldToPunchButton: React.FC<HoldToPunchButtonProps> = ({
               </div>
 
               <div>
+                <div className="mb-1.5 inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[10px] font-black text-slate-700">
+                  <Calendar className="h-3 w-3 text-emerald-600" />
+                  <span>
+                    {dayWord} {confirmPrompt.dateLabel}
+                  </span>
+                </div>
                 <h3 className="text-base font-black text-slate-900">
                   {confirmPrompt.action === 'start'
                     ? confirmPrompt.isFrancoExtra
                       ? language === 'es'
-                        ? `¿Trabajar en tu franco hoy (${confirmPrompt.timeLabel})?`
+                        ? `¿Trabajar en tu franco (${confirmPrompt.dateLabel} • ${confirmPrompt.timeLabel})?`
                         : language === 'en'
-                        ? `Work on your day off today (${confirmPrompt.timeLabel})?`
-                        : `Trabalhar no seu franco hoje (${confirmPrompt.timeLabel})?`
+                        ? `Work on your day off (${confirmPrompt.dateLabel} • ${confirmPrompt.timeLabel})?`
+                        : `Trabalhar no seu franco (${confirmPrompt.dateLabel} • ${confirmPrompt.timeLabel})?`
                       : confirmPrompt.part === 1
-                      ? `Marcar entrada do 1º turno agora (${confirmPrompt.timeLabel})?`
+                      ? `Marcar entrada do 1º turno (${confirmPrompt.dateLabel} • ${confirmPrompt.timeLabel})?`
                       : confirmPrompt.part === 2
-                      ? `Marcar entrada do 2º turno agora (${confirmPrompt.timeLabel})?`
+                      ? `Marcar entrada do 2º turno (${confirmPrompt.dateLabel} • ${confirmPrompt.timeLabel})?`
                       : language === 'es'
-                      ? `¿Seguro que quieres ingresar ahora (${confirmPrompt.timeLabel})?`
-                      : `Certeza que quer ingressar agora (${confirmPrompt.timeLabel})?`
+                      ? `¿Seguro que quieres ingresar ahora (${confirmPrompt.dateLabel} • ${confirmPrompt.timeLabel})?`
+                      : `Certeza que quer ingressar agora (${confirmPrompt.dateLabel} • ${confirmPrompt.timeLabel})?`
+                    : confirmPrompt.part === 1
+                    ? `Marcar saída do 1º turno de ${confirmPrompt.dateLabel} (${confirmPrompt.timeLabel})?`
+                    : confirmPrompt.part === 2
+                    ? `Marcar saída do 2º turno de ${confirmPrompt.dateLabel} (${confirmPrompt.timeLabel})?`
                     : language === 'es'
-                    ? `¿Seguro que quieres salir ahora (${confirmPrompt.timeLabel})?`
-                    : `Certeza que quer sair agora (${confirmPrompt.timeLabel})?`}
+                    ? `¿Marcar salida del ${confirmPrompt.dateLabel} ahora (${confirmPrompt.timeLabel})?`
+                    : `Marcar saída de ${confirmPrompt.dateLabel} agora (${confirmPrompt.timeLabel})?`}
                 </h3>
                 <p className="mt-1 text-xs font-medium text-slate-500">
-                  {confirmPrompt.withNote
+                  {confirmPrompt.action === 'end' && isStalePreviousDayShift
+                    ? language === 'es'
+                      ? `Atención: este turno empezó el ${activeShiftDateFormatted} a las ${activeShift?.startTime}. Cerrarlo ahora sumará todas las horas hasta hoy — después edita la salida en Registros.`
+                      : `Atenção: este turno começou em ${activeShiftDateFormatted} às ${activeShift?.startTime}. Encerrar agora vai contar todas as horas até hoje — lembre-se de ajustar o horário de saída em Pontos & Conferência RH → Registros.`
+                    : confirmPrompt.withNote
                     ? language === 'es'
                       ? 'Se registrará en este horario manteniendo tu observación guardada para RR. HH.'
                       : 'O ponto será marcado neste horário com sua observação salva para conferência de RH.'
