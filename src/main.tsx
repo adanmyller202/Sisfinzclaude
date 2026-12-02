@@ -6,6 +6,7 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { registerSW } from 'virtual:pwa-register';
 import { initTabBarAutoScroll } from './utils/tabBarAutoScroll.ts';
 import { initColorTheme } from './utils/colorTheme.ts';
+import { initSalaryAdvanceReceiptFlow } from './utils/salaryAdvanceReceiptFlow.ts';
 import { initSalaryIncomeSyncPrompt } from './utils/salaryIncomeSyncPrompt.ts';
 import { initPunchObservationPill } from './utils/punchObservationPill.tsx';
 import { initStatementActivityEnhancer } from './utils/statementActivityEnhancer.ts';
@@ -13,6 +14,7 @@ import './index.css';
 
 initColorTheme();
 initTabBarAutoScroll();
+initSalaryAdvanceReceiptFlow();
 initSalaryIncomeSyncPrompt();
 initPunchObservationPill();
 initStatementActivityEnhancer();

@@ -14,7 +14,7 @@ import { shiftMonthStr } from './finance';
 const OVERLAY_ID = 'sisfinz-salary-income-sync-overlay';
 const LOCAL_JOBS_PREFIX = 'sisfinz_labor_jobs_v1_';
 
-interface TrackedIncomeSnapshot {
+export interface TrackedIncomeSnapshot {
   id: string;
   name: string;
   amount: number;
@@ -22,10 +22,13 @@ interface TrackedIncomeSnapshot {
   expectedDate: string;
   startMonth: string;
   currency: CurrencyCode;
+  createdAt?: string;
+  updatedAt?: string;
   laborJobId?: string;
   salaryItemId?: string;
   salaryRefMonth?: string;
   parentSalaryIncomeId?: string;
+  exceptions?: Record<string, { amount?: number; notes?: string; isDeleted?: boolean }>;
 }
 
 interface SyncCandidate {
@@ -51,6 +54,8 @@ let unsubJobs: (() => void) | null = null;
 let cachedJobs: LaborJob[] = [];
 const prevIncomesMap = new Map<string, TrackedIncomeSnapshot>();
 let initialIncomesSeeded = false;
+let initialJobsSeeded = false;
+let didInitialReconcile = false;
 const recentlySyncedIncomeIds = new Map<string, number>();
 
 function sanitizePayload<T>(obj: T): T {
@@ -81,6 +86,14 @@ function formatMonthTitle(yyyyMm: string): string {
   return dt.toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' });
 }
 
+function getEffectiveTrackedAmount(data: any, startMonth: string): number {
+  const excAmt = startMonth ? data?.exceptions?.[startMonth]?.amount : undefined;
+  if (excAmt !== undefined && Number.isFinite(Number(excAmt))) {
+    return Math.round(Number(excAmt) * 100) / 100;
+  }
+  return Math.round((Number(data?.amount) || 0) * 100) / 100;
+}
+
 function toTrackedIncome(id: string, data: any): TrackedIncomeSnapshot {
   const startMonth =
     String(data?.startMonth || '').slice(0, 7) ||
@@ -89,56 +102,91 @@ function toTrackedIncome(id: string, data: any): TrackedIncomeSnapshot {
   return {
     id,
     name: String(data?.name || ''),
-    amount: Math.round((Number(data?.amount) || 0) * 100) / 100,
+    amount: getEffectiveTrackedAmount(data, startMonth),
     notes: String(data?.notes || ''),
     expectedDate: String(data?.expectedDate || ''),
     startMonth,
     currency: (data?.currency || 'ARS') as CurrencyCode,
+    createdAt: data?.createdAt ? String(data.createdAt) : undefined,
+    updatedAt: data?.updatedAt ? String(data.updatedAt) : undefined,
     laborJobId: data?.laborJobId ? String(data.laborJobId) : undefined,
     salaryItemId: data?.salaryItemId ? String(data.salaryItemId) : undefined,
     salaryRefMonth: data?.salaryRefMonth ? String(data.salaryRefMonth) : undefined,
     parentSalaryIncomeId: data?.parentSalaryIncomeId
       ? String(data.parentSalaryIncomeId)
       : undefined,
+    exceptions: data?.exceptions || undefined,
   };
 }
 
-function markIncomeAsRecentlySynced(incomeId: string) {
+export function markIncomeAsRecentlySynced(incomeId: string) {
   recentlySyncedIncomeIds.set(incomeId, Date.now());
 }
 
 function isRecentlySynced(incomeId: string): boolean {
   const ts = recentlySyncedIncomeIds.get(incomeId);
   if (!ts) return false;
-  if (Date.now() - ts > 6000) {
+  if (Date.now() - ts > 8000) {
     recentlySyncedIncomeIds.delete(incomeId);
     return false;
   }
   return true;
 }
 
-function findMatchingJob(income: TrackedIncomeSnapshot): LaborJob | null {
-  if (!cachedJobs.length) return null;
+export function isSalaryAdvanceIncome(income: {
+  id: string;
+  name?: string;
+  notes?: string;
+}): boolean {
+  if (!income?.id) return false;
+  if (income.id.startsWith('inc_salary_')) return false;
+  if (income.id.startsWith('inc_advance_')) return true;
+  const normName = normalizeText(income.name || '');
+  const normNotes = normalizeText(income.notes || '');
+  if (
+    normName.includes('antecipacao') ||
+    normName.includes('adelanto') ||
+    normName.includes('adiantamento')
+  ) {
+    return true;
+  }
+  if (
+    (normNotes.includes('antecipacao') || normNotes.includes('adelanto')) &&
+    !normName.startsWith('salario')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function findMatchingLaborJobForIncome(
+  income: {
+    id: string;
+    name?: string;
+    laborJobId?: string;
+    parentSalaryIncomeId?: string;
+  },
+  jobsPool: LaborJob[] = cachedJobs
+): LaborJob | null {
+  if (!jobsPool.length) return null;
   if (income.laborJobId) {
-    const byId = cachedJobs.find((j) => j.id === income.laborJobId);
+    const byId = jobsPool.find((j) => j.id === income.laborJobId);
     if (byId) return byId;
   }
   if (income.parentSalaryIncomeId) {
-    const byParent = cachedJobs.find(
+    const byParent = jobsPool.find(
       (j) =>
         j.linkedSalaryIncomeId === income.parentSalaryIncomeId ||
         `inc_salary_${j.id}` === income.parentSalaryIncomeId
     );
     if (byParent) return byParent;
   }
-  // Check salaryAdvanceHistory
-  const byHistory = cachedJobs.find((j) =>
+  const byHistory = jobsPool.find((j) =>
     (j.salaryAdvanceHistory || []).some((entry) => entry.id === income.id)
   );
   if (byHistory) return byHistory;
 
-  // Check receivedItems in monthOverrides
-  for (const job of cachedJobs) {
+  for (const job of jobsPool) {
     for (const mOv of Object.values(job.monthOverrides || {})) {
       const recMap = mOv?.receivedItems || {};
       for (const rec of Object.values(recMap)) {
@@ -152,167 +200,110 @@ function findMatchingJob(income: TrackedIncomeSnapshot): LaborJob | null {
     }
   }
 
-  // Fallback by company name in title (e.g. "Antecipação de Salário • Popolo Oroño")
-  const normName = normalizeText(income.name);
-  for (const job of cachedJobs) {
+  const normName = normalizeText(income.name || '');
+  for (const job of jobsPool) {
     const normCompany = normalizeText(job.companyName);
     if (normCompany && normName.includes(normCompany)) {
       return job;
     }
   }
 
+  // Fallback if only 1 job exists and this is clearly a salary advance
+  if (jobsPool.length === 1 && isSalaryAdvanceIncome(income)) {
+    return jobsPool[0];
+  }
+
   return null;
 }
 
-function looksLikeSalaryAdvanceIncome(income: TrackedIncomeSnapshot): boolean {
-  if (income.id.startsWith('inc_advance_')) return true;
-  const normName = normalizeText(income.name);
-  const normNotes = normalizeText(income.notes);
-  return (
-    normName.includes('antecipacao') ||
-    normName.includes('adelanto') ||
-    normName.includes('adiantamento') ||
-    normNotes.includes('antecipacao') ||
-    normNotes.includes('adelanto')
-  );
-}
+export function locateAdvanceDeductionInJob(params: {
+  job: LaborJob;
+  incomeId: string;
+  startMonth?: string;
+  referenceAmount?: number;
+}): {
+  targetMonth: string;
+  benefitId: string;
+  benefitName: string;
+  currentDeductionAmount: number;
+} | null {
+  const { job, incomeId, startMonth, referenceAmount } = params;
+  const historyMatch = (job.salaryAdvanceHistory || []).find((entry) => entry.id === incomeId);
 
-function findSyncCandidate(
-  prevIncome: TrackedIncomeSnapshot,
-  nextIncome: TrackedIncomeSnapshot
-): SyncCandidate | null {
-  // Ignore main monthly salary income itself (already synced from salary editor / partial receipt)
-  if (nextIncome.id.startsWith('inc_salary_')) return null;
-
-  const amountChanged = Math.abs(prevIncome.amount - nextIncome.amount) >= 0.01;
-  const nameChanged = prevIncome.name.trim() !== nextIncome.name.trim();
-  const notesChanged = prevIncome.notes.trim() !== nextIncome.notes.trim();
-
-  if (!amountChanged && !nameChanged && !notesChanged) return null;
-
-  const job = findMatchingJob(nextIncome) || findMatchingJob(prevIncome);
-  if (!job) return null;
-
-  // 1. Check separately-received salary item (inc_salitem_... or receivedItems match)
-  const checkReceivedItem = (): SyncCandidate | null => {
-    const monthsToSearch = new Set<string>();
-    if (nextIncome.salaryRefMonth) monthsToSearch.add(nextIncome.salaryRefMonth);
-    if (nextIncome.startMonth) {
-      monthsToSearch.add(nextIncome.startMonth);
-      monthsToSearch.add(shiftMonthStr(nextIncome.startMonth, 1));
+  const candidateMonths: string[] = [];
+  if (historyMatch?.month) candidateMonths.push(historyMatch.month);
+  if (startMonth && /^\d{4}-\d{2}$/.test(startMonth)) {
+    // Advances requested in month M often deduct from month M+1 or month M
+    const nextM = shiftMonthStr(startMonth, 1);
+    if (!candidateMonths.includes(nextM)) candidateMonths.push(nextM);
+    if (!candidateMonths.includes(startMonth)) candidateMonths.push(startMonth);
+    const prevM = shiftMonthStr(startMonth, -1);
+    if (!candidateMonths.includes(prevM)) candidateMonths.push(prevM);
+  }
+  for (const mKey of Object.keys(job.monthOverrides || {})) {
+    if (!candidateMonths.includes(mKey)) candidateMonths.push(mKey);
+  }
+  for (const snap of job.salaryHistory || []) {
+    if (snap.effectiveFromMonth && !candidateMonths.includes(snap.effectiveFromMonth)) {
+      candidateMonths.push(snap.effectiveFromMonth);
     }
-    for (const mKey of Object.keys(job.monthOverrides || {})) {
-      monthsToSearch.add(mKey);
-    }
-
-    for (const mKey of monthsToSearch) {
-      const recMap = getMonthReceivedItemsMap(job, mKey);
-      for (const [itemId, entry] of Object.entries(recMap)) {
-        const matchesDirect = entry.linkedIncomeId === nextIncome.id;
-        const matchesInst = (entry.installments || []).some(
-          (i) => i.linkedIncomeId === nextIncome.id
-        );
-        if (matchesDirect || matchesInst || (nextIncome.salaryItemId && itemId === nextIncome.salaryItemId)) {
-          return {
-            kind: 'received_item',
-            income: nextIncome,
-            prevIncome,
-            job,
-            targetMonth: mKey,
-            itemLabel: entry.itemName || nextIncome.name,
-            oldAmount: prevIncome.amount,
-            newAmount: nextIncome.amount,
-            oldLabel: prevIncome.name,
-            newLabel: nextIncome.name,
-            receivedItemId: itemId,
-          };
-        }
-      }
-    }
-    return null;
-  };
-
-  if (nextIncome.id.startsWith('inc_salitem_') || nextIncome.salaryItemId) {
-    const recCandidate = checkReceivedItem();
-    if (recCandidate) return recCandidate;
   }
 
-  // 2. Check Salary Advance / Deduction (Adelanto / Antecipação de salário)
-  const historyMatch = (job.salaryAdvanceHistory || []).find(
-    (entry) => entry.id === nextIncome.id
-  );
+  // 1. Exact amount match against referenceAmount (e.g., 250.000) or historyMatch.amount
+  const matchTargets = [
+    ...(referenceAmount && referenceAmount > 0 ? [referenceAmount] : []),
+    ...(historyMatch?.amount && historyMatch.amount > 0 ? [historyMatch.amount] : []),
+  ];
 
-  if (historyMatch || looksLikeSalaryAdvanceIncome(nextIncome) || looksLikeSalaryAdvanceIncome(prevIncome)) {
-    const candidateMonths: string[] = [];
-    if (historyMatch?.month) candidateMonths.push(historyMatch.month);
-    if (nextIncome.startMonth) {
-      if (!candidateMonths.includes(nextIncome.startMonth)) {
-        candidateMonths.push(nextIncome.startMonth);
-      }
-      const nextM = shiftMonthStr(nextIncome.startMonth, 1);
-      if (!candidateMonths.includes(nextM)) candidateMonths.push(nextM);
-      const prevM = shiftMonthStr(nextIncome.startMonth, -1);
-      if (!candidateMonths.includes(prevM)) candidateMonths.push(prevM);
-    }
-    for (const mKey of Object.keys(job.monthOverrides || {})) {
-      if (!candidateMonths.includes(mKey)) candidateMonths.push(mKey);
-    }
-
-    // Find the deduction item whose calculatedAmount or rawValue matches prevIncome.amount (e.g., 250.000)
-    let bestMonth: string | null = null;
-    let bestBenefit: { id: string; name: string; calculatedAmount: number } | null = null;
-
+  for (const amtTarget of matchTargets) {
     for (const mKey of candidateMonths) {
       const calc = calculateMonthSalary(job, mKey);
       const deductions = calc.benefits.filter((b) => b.enabled && b.isDeduction);
-      const exactMatch = deductions.find(
-        (b) => Math.abs(b.calculatedAmount - prevIncome.amount) < 0.01
-      );
-      if (exactMatch) {
-        bestMonth = mKey;
-        bestBenefit = exactMatch;
-        break;
+      const exact = deductions.find((b) => Math.abs(b.calculatedAmount - amtTarget) < 0.01);
+      if (exact) {
+        return {
+          targetMonth: mKey,
+          benefitId: exact.id,
+          benefitName: exact.name,
+          currentDeductionAmount: exact.calculatedAmount,
+        };
       }
     }
+  }
 
-    // Fallback: if there is a single active deduction in the history/start month, match it
-    if (!bestBenefit) {
-      for (const mKey of candidateMonths) {
-        const calc = calculateMonthSalary(job, mKey);
-        const deductions = calc.benefits.filter((b) => b.enabled && b.isDeduction && b.calculatedAmount > 0);
-        if (deductions.length === 1) {
-          bestMonth = mKey;
-          bestBenefit = deductions[0];
-          break;
-        }
-      }
-    }
-
-    if (bestMonth && bestBenefit) {
-      // Avoid prompting if the deduction already equals the new amount
-      if (Math.abs(bestBenefit.calculatedAmount - nextIncome.amount) < 0.01 && !nameChanged) {
-        return null;
-      }
+  // 2. Fallback: find an enabled deduction named Adelanto / Antecipação (or single active deduction)
+  for (const mKey of candidateMonths) {
+    const calc = calculateMonthSalary(job, mKey);
+    const deductions = calc.benefits.filter(
+      (b) => b.enabled && b.isDeduction && b.calculatedAmount > 0
+    );
+    const namedAdvance = deductions.find((b) => {
+      const n = normalizeText(b.name);
+      return n.includes('antecipacao') || n.includes('adelanto') || n.includes('adiantamento');
+    });
+    if (namedAdvance) {
       return {
-        kind: 'advance_deduction',
-        income: nextIncome,
-        prevIncome,
-        job,
-        targetMonth: bestMonth,
-        itemLabel: bestBenefit.name,
-        oldAmount: bestBenefit.calculatedAmount,
-        newAmount: nextIncome.amount,
-        oldLabel: prevIncome.name,
-        newLabel: nextIncome.name,
-        deductionBenefitId: bestBenefit.id,
+        targetMonth: mKey,
+        benefitId: namedAdvance.id,
+        benefitName: namedAdvance.name,
+        currentDeductionAmount: namedAdvance.calculatedAmount,
+      };
+    }
+    if (deductions.length === 1) {
+      return {
+        targetMonth: mKey,
+        benefitId: deductions[0].id,
+        benefitName: deductions[0].name,
+        currentDeductionAmount: deductions[0].calculatedAmount,
       };
     }
   }
 
-  return checkReceivedItem();
+  return null;
 }
 
 function updateLocalJobsCache(uid: string, updatedJob: LaborJob) {
+  cachedJobs = cachedJobs.map((j) => (j.id === updatedJob.id ? updatedJob : j));
   try {
     const key = `${LOCAL_JOBS_PREFIX}${uid}`;
     const raw = localStorage.getItem(key);
@@ -394,74 +385,214 @@ async function syncMainSalaryIncome(uid: string, updatedJob: LaborJob, targetMon
   );
 }
 
-async function applySyncToLaborAgenda(candidate: SyncCandidate): Promise<void> {
-  const uid = currentUid || auth.currentUser?.uid;
-  if (!uid) return;
-
-  const { job, targetMonth, newAmount } = candidate;
+/**
+ * Syncs an approved / edited salary advance amount (from Receitas) directly into the
+ * matching LaborJob deduction in Salários & Benefícios AND updates the monthly salary forecast.
+ * Always prioritizes the Receitas value when they differ.
+ */
+export async function syncAdvanceAmountToLaborJob(params: {
+  uid: string;
+  job: LaborJob;
+  incomeId: string;
+  targetMonth: string;
+  deductionBenefitId: string;
+  newAmount: number;
+}): Promise<LaborJob> {
+  const { uid, job, incomeId, targetMonth, deductionBenefitId, newAmount } = params;
   const now = new Date().toISOString();
-  let updatedJob: LaborJob = JSON.parse(JSON.stringify(job));
+  const updatedJob: LaborJob = JSON.parse(JSON.stringify(job));
 
-  if (candidate.kind === 'advance_deduction' && candidate.deductionBenefitId) {
-    const benId = candidate.deductionBenefitId;
-    const prevMonthOv = updatedJob.monthOverrides?.[targetMonth] || {};
+  const prevMonthOv = updatedJob.monthOverrides?.[targetMonth] || {};
 
-    // Check if the deduction lives in singleMonthBenefits, extraBenefits, or salaryHistory
-    const updateBenefitList = (list?: LaborBenefit[]) =>
-      (list || []).map((b) =>
-        b.id === benId
-          ? { ...b, type: 'fixed' as const, value: newAmount }
-          : b
-      );
+  const updateBenefitList = (list?: LaborBenefit[]) =>
+    (list || []).map((b) =>
+      b.id === deductionBenefitId ? { ...b, type: 'fixed' as const, value: newAmount } : b
+    );
 
-    const hasSingleMonth = (prevMonthOv.singleMonthBenefits || []).some((b) => b.id === benId);
-    const hasExtra = (prevMonthOv.extraBenefits || []).some((b) => b.id === benId);
+  const hasSingleMonth = (prevMonthOv.singleMonthBenefits || []).some(
+    (b) => b.id === deductionBenefitId
+  );
+  const hasExtra = (prevMonthOv.extraBenefits || []).some(
+    (b) => b.id === deductionBenefitId
+  );
 
-    const nextMonthOv = {
+  updatedJob.monthOverrides = {
+    ...(updatedJob.monthOverrides || {}),
+    [targetMonth]: {
       ...prevMonthOv,
       benefitValueOverrides: {
         ...(prevMonthOv.benefitValueOverrides || {}),
-        [benId]: newAmount,
+        [deductionBenefitId]: newAmount,
       },
       benefitTypeOverrides: {
         ...(prevMonthOv.benefitTypeOverrides || {}),
-        [benId]: 'fixed' as const,
+        [deductionBenefitId]: 'fixed' as const,
       },
       ...(hasSingleMonth
         ? { singleMonthBenefits: updateBenefitList(prevMonthOv.singleMonthBenefits) }
         : {}),
       ...(hasExtra ? { extraBenefits: updateBenefitList(prevMonthOv.extraBenefits) } : {}),
-    };
+    },
+  };
 
-    updatedJob.monthOverrides = {
-      ...(updatedJob.monthOverrides || {}),
-      [targetMonth]: nextMonthOv,
-    };
+  // If the deduction also lives in salaryHistory for this exact effective month, update it there too
+  const activeSnap = getEffectiveSalarySnapshot(updatedJob, targetMonth);
+  if (
+    activeSnap &&
+    activeSnap.effectiveFromMonth === targetMonth &&
+    (activeSnap.benefits || []).some((b) => b.id === deductionBenefitId)
+  ) {
+    updatedJob.salaryHistory = (updatedJob.salaryHistory || []).map((s) =>
+      s.effectiveFromMonth === activeSnap.effectiveFromMonth
+        ? { ...s, benefits: updateBenefitList(s.benefits) }
+        : s
+    );
+  }
 
-    // If the deduction also exists in the effective salary snapshot for this month and no other month overrides it,
-    // update it in the snapshot ONLY if it was in salaryHistory for this exact effectiveFromMonth
-    const activeSnap = getEffectiveSalarySnapshot(updatedJob, targetMonth);
-    if (
-      activeSnap &&
-      activeSnap.effectiveFromMonth === targetMonth &&
-      (activeSnap.benefits || []).some((b) => b.id === benId)
-    ) {
-      updatedJob.salaryHistory = (updatedJob.salaryHistory || []).map((s) =>
-        s.effectiveFromMonth === activeSnap.effectiveFromMonth
-          ? { ...s, benefits: updateBenefitList(s.benefits) }
-          : s
-      );
+  if (Array.isArray(updatedJob.salaryAdvanceHistory)) {
+    updatedJob.salaryAdvanceHistory = updatedJob.salaryAdvanceHistory.map((entry) =>
+      entry.id === incomeId ? { ...entry, amount: newAmount } : entry
+    );
+  }
+
+  updatedJob.updatedAt = now;
+
+  updateLocalJobsCache(uid, updatedJob);
+  await setDoc(
+    doc(db, 'users', uid, 'labor_jobs', updatedJob.id),
+    sanitizePayload(updatedJob),
+    { merge: true }
+  );
+
+  await syncMainSalaryIncome(uid, updatedJob, targetMonth);
+  return updatedJob;
+}
+
+function findSyncCandidate(
+  prevIncome: TrackedIncomeSnapshot,
+  nextIncome: TrackedIncomeSnapshot
+): SyncCandidate | null {
+  if (nextIncome.id.startsWith('inc_salary_')) return null;
+
+  const amountChanged = Math.abs(prevIncome.amount - nextIncome.amount) >= 0.01;
+  const nameChanged = prevIncome.name.trim() !== nextIncome.name.trim();
+  const notesChanged = prevIncome.notes.trim() !== nextIncome.notes.trim();
+
+  if (!amountChanged && !nameChanged && !notesChanged) return null;
+
+  const job =
+    findMatchingLaborJobForIncome(nextIncome) || findMatchingLaborJobForIncome(prevIncome);
+  if (!job) return null;
+
+  const checkReceivedItem = (): SyncCandidate | null => {
+    const monthsToSearch = new Set<string>();
+    if (nextIncome.salaryRefMonth) monthsToSearch.add(nextIncome.salaryRefMonth);
+    if (nextIncome.startMonth) {
+      monthsToSearch.add(nextIncome.startMonth);
+      monthsToSearch.add(shiftMonthStr(nextIncome.startMonth, 1));
+    }
+    for (const mKey of Object.keys(job.monthOverrides || {})) {
+      monthsToSearch.add(mKey);
     }
 
-    // Update salaryAdvanceHistory audit entry if present
-    if (Array.isArray(updatedJob.salaryAdvanceHistory)) {
-      updatedJob.salaryAdvanceHistory = updatedJob.salaryAdvanceHistory.map((entry) =>
-        entry.id === candidate.income.id
-          ? { ...entry, amount: newAmount }
-          : entry
-      );
+    for (const mKey of monthsToSearch) {
+      const recMap = getMonthReceivedItemsMap(job, mKey);
+      for (const [itemId, entry] of Object.entries(recMap)) {
+        const matchesDirect = entry.linkedIncomeId === nextIncome.id;
+        const matchesInst = (entry.installments || []).some(
+          (i) => i.linkedIncomeId === nextIncome.id
+        );
+        if (
+          matchesDirect ||
+          matchesInst ||
+          (nextIncome.salaryItemId && itemId === nextIncome.salaryItemId)
+        ) {
+          return {
+            kind: 'received_item',
+            income: nextIncome,
+            prevIncome,
+            job,
+            targetMonth: mKey,
+            itemLabel: entry.itemName || nextIncome.name,
+            oldAmount: prevIncome.amount,
+            newAmount: nextIncome.amount,
+            oldLabel: prevIncome.name,
+            newLabel: nextIncome.name,
+            receivedItemId: itemId,
+          };
+        }
+      }
     }
-  } else if (candidate.kind === 'received_item' && candidate.receivedItemId) {
+    return null;
+  };
+
+  if (nextIncome.id.startsWith('inc_salitem_') || nextIncome.salaryItemId) {
+    const recCandidate = checkReceivedItem();
+    if (recCandidate) return recCandidate;
+  }
+
+  const historyMatch = (job.salaryAdvanceHistory || []).find(
+    (entry) => entry.id === nextIncome.id
+  );
+
+  if (
+    historyMatch ||
+    isSalaryAdvanceIncome(nextIncome) ||
+    isSalaryAdvanceIncome(prevIncome)
+  ) {
+    const located = locateAdvanceDeductionInJob({
+      job,
+      incomeId: nextIncome.id,
+      startMonth: nextIncome.startMonth,
+      referenceAmount: prevIncome.amount,
+    });
+
+    if (located) {
+      if (
+        Math.abs(located.currentDeductionAmount - nextIncome.amount) < 0.01 &&
+        !nameChanged
+      ) {
+        return null;
+      }
+      return {
+        kind: 'advance_deduction',
+        income: nextIncome,
+        prevIncome,
+        job,
+        targetMonth: located.targetMonth,
+        itemLabel: located.benefitName,
+        oldAmount: located.currentDeductionAmount,
+        newAmount: nextIncome.amount,
+        oldLabel: prevIncome.name,
+        newLabel: nextIncome.name,
+        deductionBenefitId: located.benefitId,
+      };
+    }
+  }
+
+  return checkReceivedItem();
+}
+
+async function applySyncToLaborAgenda(candidate: SyncCandidate): Promise<void> {
+  const uid = currentUid || auth.currentUser?.uid;
+  if (!uid) return;
+
+  if (candidate.kind === 'advance_deduction' && candidate.deductionBenefitId) {
+    await syncAdvanceAmountToLaborJob({
+      uid,
+      job: candidate.job,
+      incomeId: candidate.income.id,
+      targetMonth: candidate.targetMonth,
+      deductionBenefitId: candidate.deductionBenefitId,
+      newAmount: candidate.newAmount,
+    });
+    return;
+  }
+
+  if (candidate.kind === 'received_item' && candidate.receivedItemId) {
+    const { job, targetMonth, newAmount } = candidate;
+    const now = new Date().toISOString();
+    const updatedJob: LaborJob = JSON.parse(JSON.stringify(job));
     const itemId = candidate.receivedItemId;
     const prevMonthOv = updatedJob.monthOverrides?.[targetMonth] || {};
     const prevRecMap = { ...(prevMonthOv.receivedItems || {}) };
@@ -497,21 +628,68 @@ async function applySyncToLaborAgenda(candidate: SyncCandidate): Promise<void> {
           receivedItems: prevRecMap,
         },
       };
+      updatedJob.updatedAt = now;
+
+      updateLocalJobsCache(uid, updatedJob);
+      await setDoc(
+        doc(db, 'users', uid, 'labor_jobs', updatedJob.id),
+        sanitizePayload(updatedJob),
+        { merge: true }
+      );
+      await syncMainSalaryIncome(uid, updatedJob, targetMonth);
     }
   }
+}
 
-  updatedJob.updatedAt = now;
+/**
+ * Automatic priority reconciliation on startup:
+ * If a salary advance income in Receitas was edited (e.g. changed from 250.000 to 180.000)
+ * and the corresponding deduction in Jornada Laboral (Salários e Benefícios) still holds the old value,
+ * prioritize the Receitas value and sync Jornada Laboral + monthly salary automatically.
+ */
+async function reconcileExistingAdvanceMismatches() {
+  if (didInitialReconcile || !initialIncomesSeeded || !initialJobsSeeded) return;
+  const uid = currentUid || auth.currentUser?.uid;
+  if (!uid || !cachedJobs.length) return;
+  didInitialReconcile = true;
 
-  // 1. Save updated LaborJob to Firestore & localStorage
-  updateLocalJobsCache(uid, updatedJob);
-  await setDoc(
-    doc(db, 'users', uid, 'labor_jobs', updatedJob.id),
-    sanitizePayload(updatedJob),
-    { merge: true }
-  );
+  for (const income of prevIncomesMap.values()) {
+    if (!isSalaryAdvanceIncome(income) || income.amount <= 0) continue;
 
-  // 2. Recalculate and sync the main monthly salary income so all screens reflect the updated net salary
-  await syncMainSalaryIncome(uid, updatedJob, targetMonth);
+    const job = findMatchingLaborJobForIncome(income, cachedJobs);
+    if (!job) continue;
+
+    const historyMatch = (job.salaryAdvanceHistory || []).find((h) => h.id === income.id);
+    const wasIncomeEditedAfterCreation =
+      Boolean(income.updatedAt && income.createdAt && income.updatedAt !== income.createdAt) ||
+      Boolean(historyMatch && Math.abs(historyMatch.amount - income.amount) >= 0.01);
+
+    if (!wasIncomeEditedAfterCreation) continue;
+
+    const located = locateAdvanceDeductionInJob({
+      job,
+      incomeId: income.id,
+      startMonth: income.startMonth,
+      referenceAmount: historyMatch?.amount,
+    });
+    if (!located) continue;
+
+    // If Labor Agenda has a different value than Receitas, prioritize Receitas!
+    if (Math.abs(located.currentDeductionAmount - income.amount) >= 0.01) {
+      try {
+        await syncAdvanceAmountToLaborJob({
+          uid,
+          job,
+          incomeId: income.id,
+          targetMonth: located.targetMonth,
+          deductionBenefitId: located.benefitId,
+          newAmount: income.amount,
+        });
+      } catch (err) {
+        console.warn('[salaryIncomeSyncPrompt] Initial advance reconciliation failed:', err);
+      }
+    }
+  }
 }
 
 function showSyncToast(message: string) {
@@ -663,9 +841,10 @@ function attachListenersForUser(uid: string) {
   prevIncomesMap.clear();
   cachedJobs = [];
   initialIncomesSeeded = false;
+  initialJobsSeeded = false;
+  didInitialReconcile = false;
   currentUid = uid;
 
-  // 1. Subscribe to labor_jobs
   unsubJobs = onSnapshot(
     collection(db, 'users', uid, 'labor_jobs'),
     (snap) => {
@@ -674,13 +853,12 @@ function attachListenersForUser(uid: string) {
         list.push({ ...(docSnap.data() as LaborJob), id: docSnap.id });
       });
       cachedJobs = list;
+      initialJobsSeeded = true;
+      void reconcileExistingAdvanceMismatches();
     },
-    () => {
-      // ignore permission/offline errors
-    }
+    () => {}
   );
 
-  // 2. Subscribe to incomes and detect edits to linked salary advances / items
   unsubIncomes = onSnapshot(
     collection(db, 'users', uid, 'incomes'),
     (snap) => {
@@ -689,6 +867,7 @@ function attachListenersForUser(uid: string) {
           prevIncomesMap.set(docSnap.id, toTrackedIncome(docSnap.id, docSnap.data()));
         });
         initialIncomesSeeded = true;
+        void reconcileExistingAdvanceMismatches();
         return;
       }
 
@@ -708,13 +887,30 @@ function attachListenersForUser(uid: string) {
 
         const candidate = findSyncCandidate(prevIncome, nextIncome);
         if (candidate) {
-          openSyncConfirmModal(candidate);
+          // For salary advances edited directly in Receitas, prioritize Receitas immediately
+          // and notify with a confirmation toast (or modal for other salary items)
+          if (candidate.kind === 'advance_deduction' && candidate.deductionBenefitId) {
+            void (async () => {
+              try {
+                await applySyncToLaborAgenda(candidate);
+                const newValStr = formatCurrency(
+                  candidate.newAmount,
+                  candidate.job.currency || candidate.income.currency || 'ARS'
+                );
+                showSyncToast(
+                  `${candidate.itemLabel} atualizado para -${newValStr} em Salários & Benefícios!`
+                );
+              } catch {
+                openSyncConfirmModal(candidate);
+              }
+            })();
+          } else {
+            openSyncConfirmModal(candidate);
+          }
         }
       }
     },
-    () => {
-      // ignore permission/offline errors
-    }
+    () => {}
   );
 }
 
@@ -736,6 +932,8 @@ export function initSalaryIncomeSyncPrompt() {
       prevIncomesMap.clear();
       cachedJobs = [];
       initialIncomesSeeded = false;
+      initialJobsSeeded = false;
+      didInitialReconcile = false;
     }
   });
 }
