@@ -68,6 +68,19 @@ function getDefaultTimeStr(): string {
   )}`;
 }
 
+function detectIosNonStandalone(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isIos =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!isIos) return false;
+  const isStandalone =
+    window.matchMedia?.('(display-mode: standalone)')?.matches ||
+    Boolean((navigator as any).standalone);
+  return !isStandalone;
+}
+
 export const FinzyRemindersModal: React.FC<FinzyRemindersModalProps> = ({
   isOpen,
   onClose,
@@ -96,6 +109,68 @@ export const FinzyRemindersModal: React.FC<FinzyRemindersModalProps> = ({
   const [important, setImportant] = useState(true);
   const [filterMode, setFilterMode] = useState<'pending' | 'recurring' | 'done' | 'all'>('pending');
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const [isRequestingNotif, setIsRequestingNotif] = useState(false);
+  const [notifFeedback, setNotifFeedback] = useState<{
+    tone: 'success' | 'warn';
+    text: string;
+  } | null>(null);
+
+  const handleEnableNotifications = async () => {
+    if (isRequestingNotif) return;
+    setIsRequestingNotif(true);
+    setNotifFeedback(null);
+
+    try {
+      const hasNotificationApi =
+        typeof window !== 'undefined' && 'Notification' in window;
+
+      if (!hasNotificationApi) {
+        if (detectIosNonStandalone()) {
+          setNotifFeedback({
+            tone: 'warn',
+            text: isEs
+              ? 'En iPhone/iPad, agrega SisFinz a la Pantalla de Inicio (Compartir → Agregar a inicio) para activar avisos del sistema.'
+              : 'No iPhone/iPad, adicione o SisFinz à Tela de Início (Compartilhar → Adicionar à Tela de Início) para liberar avisos no dispositivo.',
+          });
+        } else {
+          setNotifFeedback({
+            tone: 'warn',
+            text: isEs
+              ? 'Este navegador no soporta notificaciones del sistema. Los avisos de Finzy dentro de la app siguen activos.'
+              : 'Este navegador não suporta notificações do sistema. Os avisos do Finzy na tela continuam ativos normalmente.',
+          });
+        }
+        return;
+      }
+
+      const result = await onRequestNotifPermission();
+      if (result === 'granted') {
+        setNotifFeedback({
+          tone: 'success',
+          text: isEs
+            ? '¡Avisos activados en tu dispositivo!'
+            : 'Avisos ativados no seu dispositivo!',
+        });
+      } else if (result === 'denied') {
+        setNotifFeedback({
+          tone: 'warn',
+          text: isEs
+            ? 'Las notificaciones están bloqueadas. Actívalas en Ajustes → Notificaciones → SisFinz (o en permisos del navegador).'
+            : 'As notificações estão bloqueadas. Libere em Ajustes → Notificações → SisFinz (ou nas permissões do site no navegador).',
+        });
+      } else {
+        setNotifFeedback({
+          tone: 'warn',
+          text: isEs
+            ? 'Permiso no confirmado. Toca de nuevo y elige "Permitir".'
+            : 'Permissão não confirmada. Toque novamente e escolha "Permitir".',
+        });
+      }
+    } finally {
+      setIsRequestingNotif(false);
+    }
+  };
 
   const recurringCount = useMemo(
     () => reminders.filter((r) => r.repeat !== 'none').length,
@@ -218,30 +293,57 @@ export const FinzyRemindersModal: React.FC<FinzyRemindersModalProps> = ({
 
               <div className="flex-1 overflow-y-auto px-3.5 py-3.5">
                 <div className="mx-auto max-w-xl space-y-3.5 pb-16">
-                  {/* Permission Prompt Only When Not Yet Granted */}
-                  {notifPermission !== 'granted' && (
-                    <div className="flex items-center justify-between gap-2.5 rounded-2xl border border-emerald-200/80 bg-white px-3.5 py-2.5 shadow-2xs">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <FinzyMascot
-                          mood="calm"
-                          routineState="normal"
-                          skinId={skinId}
-                          size={36}
-                        />
-                        <div className="text-xs font-black text-slate-800 truncate">
-                          {isEs
-                            ? 'Permitir avisos en el dispositivo'
-                            : 'Permitir avisos no dispositivo'}
+                  {/* Permission Prompt Only When Not Yet Granted (or brief confirmation) */}
+                  {(notifPermission !== 'granted' || notifFeedback?.tone === 'success') && (
+                    <div className="rounded-2xl border border-emerald-200/80 bg-white px-3.5 py-2.5 shadow-2xs space-y-2">
+                      <div className="flex items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <FinzyMascot
+                            mood={notifPermission === 'granted' ? 'happy' : 'calm'}
+                            routineState="normal"
+                            skinId={skinId}
+                            size={36}
+                          />
+                          <div className="text-xs font-black text-slate-800 truncate">
+                            {notifPermission === 'granted'
+                              ? isEs
+                                ? 'Avisos activados en el dispositivo'
+                                : 'Avisos ativados no dispositivo'
+                              : isEs
+                              ? 'Permitir avisos en el dispositivo'
+                              : 'Permitir avisos no dispositivo'}
+                          </div>
                         </div>
+
+                        {notifPermission !== 'granted' && (
+                          <button
+                            type="button"
+                            disabled={isRequestingNotif}
+                            onClick={handleEnableNotifications}
+                            className="rounded-xl bg-emerald-600 px-3 py-1.5 text-[10px] font-black uppercase tracking-wider text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer shrink-0"
+                          >
+                            {isRequestingNotif
+                              ? isEs
+                                ? 'Activando...'
+                                : 'Ativando...'
+                              : isEs
+                              ? 'Activar'
+                              : 'Ativar'}
+                          </button>
+                        )}
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={onRequestNotifPermission}
-                        className="rounded-xl bg-emerald-600 px-3 py-1.5 text-[10px] font-black uppercase tracking-wider text-white hover:bg-emerald-700 cursor-pointer shrink-0"
-                      >
-                        {isEs ? 'Activar' : 'Ativar'}
-                      </button>
+                      {notifFeedback && (
+                        <div
+                          className={`rounded-xl px-3 py-2 text-[11px] font-bold leading-snug ${
+                            notifFeedback.tone === 'success'
+                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                              : 'bg-amber-50 text-amber-900 border border-amber-200'
+                          }`}
+                        >
+                          {notifFeedback.text}
+                        </div>
+                      )}
                     </div>
                   )}
 

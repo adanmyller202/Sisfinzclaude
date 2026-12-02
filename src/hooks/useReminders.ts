@@ -149,6 +149,32 @@ export async function dispatchSystemNotification(item: ReminderItem, language: L
   }
 }
 
+function requestNotificationPermissionCompat(): Promise<NotificationPermission> {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return Promise.resolve('denied');
+  }
+  return new Promise((resolve) => {
+    try {
+      const maybePromise = Notification.requestPermission((cbResult) => {
+        resolve(cbResult);
+      });
+      if (maybePromise && typeof (maybePromise as Promise<NotificationPermission>).then === 'function') {
+        (maybePromise as Promise<NotificationPermission>)
+          .then((res) => resolve(res))
+          .catch(() => resolve(Notification.permission || 'denied'));
+      }
+    } catch {
+      try {
+        Notification.requestPermission()
+          .then((res) => resolve(res))
+          .catch(() => resolve(Notification.permission || 'denied'));
+      } catch {
+        resolve('denied');
+      }
+    }
+  });
+}
+
 export function useReminders(language: LanguageCode = 'pt') {
   const { user } = useAuth();
   const uid = user?.uid || auth.currentUser?.uid || null;
@@ -286,26 +312,48 @@ export function useReminders(language: LanguageCode = 'pt') {
     return () => unsub();
   }, [uid, saveLocal]);
 
-  // If permission was already granted, attempt background push registration silently
+  // Keep Notification.permission synced when user returns from browser/device settings
   useEffect(() => {
-    if (!uid) return;
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-      setNotifPermission('granted');
-      registerWebPushSubscription().catch(() => {});
-    }
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    const syncPermission = () => {
+      const current = Notification.permission;
+      setNotifPermission(current);
+      if (uid && current === 'granted') {
+        registerWebPushSubscription().catch(() => {});
+      }
+    };
+    syncPermission();
+    window.addEventListener('focus', syncPermission);
+    document.addEventListener('visibilitychange', syncPermission);
+    return () => {
+      window.removeEventListener('focus', syncPermission);
+      document.removeEventListener('visibilitychange', syncPermission);
+    };
   }, [uid, registerWebPushSubscription]);
 
   const requestSystemNotificationPermission = useCallback(async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return 'denied' as const;
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotifPermission('denied');
+      return 'denied' as const;
+    }
+    if (Notification.permission === 'granted') {
+      setNotifPermission('granted');
+      registerWebPushSubscription().catch(() => {});
+      return 'granted' as const;
+    }
     try {
-      const res = await Notification.requestPermission();
+      const res = await requestNotificationPermissionCompat();
       setNotifPermission(res);
       if (res === 'granted') {
-        await registerWebPushSubscription();
+        // Confirm visually/audibly and register Web Push in background
+        playReminderChime(false);
+        registerWebPushSubscription().catch(() => {});
       }
       return res;
     } catch {
-      return 'denied' as const;
+      const fallback = Notification.permission || 'denied';
+      setNotifPermission(fallback);
+      return fallback;
     }
   }, [registerWebPushSubscription]);
 

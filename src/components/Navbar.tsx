@@ -5,7 +5,6 @@ import {
   Calendar,
   TrendingUp,
   Award,
-  Sparkles,
   CheckSquare,
   Bell,
 } from 'lucide-react';
@@ -188,38 +187,8 @@ export const Navbar: React.FC<NavbarProps> = ({
             </div>
           </div>
 
-          {/* Right: Compact Franco Pill + Reminders + Checklist + Finzy Vivo Mascot */}
+          {/* Right: Reminders + Checklist + Finzy Vivo Mascot */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {living.franco.hasJob && (
-              <button
-                type="button"
-                onClick={() => setIsLivingModalOpen(true)}
-                className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-black transition-all cursor-pointer ${
-                  living.franco.isFrancoToday
-                    ? 'border-purple-300 bg-purple-50 text-purple-900'
-                    : living.franco.isLongStreakWarning
-                    ? 'border-amber-300 bg-amber-50 text-amber-900'
-                    : 'border-emerald-200 bg-emerald-50/70 text-emerald-900 hover:bg-emerald-100/70'
-                }`}
-                title={
-                  language === 'es'
-                    ? living.franco.statusHeadlineEs
-                    : living.franco.statusHeadlinePt
-                }
-              >
-                <Sparkles className="h-3 w-3 text-emerald-600" />
-                <span>
-                  {living.franco.isFrancoToday
-                    ? language === 'es'
-                      ? 'Franco hoy'
-                      : 'Franco hoje'
-                    : `${living.franco.daysUntilFranco}d ${
-                        language === 'es' ? 'p/ Franco' : 'p/ Franco'
-                      }`}
-                </span>
-              </button>
-            )}
-
             {onOpenReminders && (
               <motion.button
                 whileHover={{ scale: 1.05 }}
