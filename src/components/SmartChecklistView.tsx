@@ -18,6 +18,7 @@ import {
   CircleDashed,
   CheckCircle2,
   SlidersHorizontal,
+  Pencil,
 } from 'lucide-react';
 import { LanguageCode } from '../types';
 import { useAuth } from '../context/AuthContext';
@@ -240,9 +241,9 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
     if (typeof window === 'undefined') return createDefaultChecklists(language);
     try {
       const raw = localStorage.getItem(storageKey);
-      if (raw) {
+      if (raw !== null) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch {
       // ignore
@@ -250,14 +251,29 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
     return createDefaultChecklists(language);
   });
 
-  const [selectedListId, setSelectedListId] = useState<string>(() => lists[0]?.id || 'tpl_mochila');
+  const [selectedListId, setSelectedListId] = useState<string>(() => lists[0]?.id || '');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [newItemText, setNewItemText] = useState('');
   const [newItemTag, setNewItemTag] = useState<ChecklistTag>('essential');
   const [pulseId, setPulseId] = useState<string | null>(null);
-  const [isCreateListOpen, setIsCreateListOpen] = useState(false);
-  const [newListTitle, setNewListTitle] = useState('');
-  const [newListIcon, setNewListIcon] = useState<ReusableChecklist['icon']>('backpack');
+
+  // Create / Edit List Modal state
+  const [isListModalOpen, setIsListModalOpen] = useState(false);
+  const [editingListId, setEditingListId] = useState<string | null>(null);
+  const [listModalTitle, setListModalTitle] = useState('');
+  const [listModalIcon, setListModalIcon] = useState<ReusableChecklist['icon']>('backpack');
+
+  // Delete List confirmation + undo state
+  const [listPendingDelete, setListPendingDelete] = useState<ReusableChecklist | null>(null);
+  const [deletedListBackup, setDeletedListBackup] = useState<{
+    list: ReusableChecklist;
+    index: number;
+  } | null>(null);
+
+  // Inline item editing state
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [editingItemText, setEditingItemText] = useState('');
+
   const [lastBackupBeforeReset, setLastBackupBeforeReset] = useState<ReusableChecklist | null>(null);
 
   useEffect(() => {
@@ -268,7 +284,7 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
       (snap) => {
         if (snap.exists()) {
           const data = snap.data();
-          if (Array.isArray(data?.lists) && data.lists.length > 0) {
+          if (Array.isArray(data?.lists)) {
             setLists(data.lists);
             try {
               localStorage.setItem(storageKey, JSON.stringify(data.lists));
@@ -284,7 +300,11 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
   }, [user?.uid, storageKey]);
 
   useEffect(() => {
-    if (!lists.some((l) => l.id === selectedListId) && lists[0]) {
+    if (lists.length === 0) {
+      if (selectedListId !== '') setSelectedListId('');
+      return;
+    }
+    if (!lists.some((l) => l.id === selectedListId)) {
       setSelectedListId(lists[0].id);
     }
   }, [lists, selectedListId]);
@@ -332,7 +352,7 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
   }, [activeList, statusFilter]);
 
   const handleToggleItem = async (itemId: string) => {
-    if (!activeList) return;
+    if (!activeList || editingItemId === itemId) return;
     const target = activeList.items.find((x) => x.id === itemId);
     const nextChecked = target ? !target.checked : true;
     setLastBackupBeforeReset(null);
@@ -368,6 +388,28 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
           const nextTag = order[(idx + 1) % order.length];
           return { ...it, tag: nextTag };
         }),
+      };
+    });
+    await persistLists(next);
+  };
+
+  const handleStartEditItem = (item: ReusableChecklistItem) => {
+    setEditingItemId(item.id);
+    setEditingItemText(item.label);
+  };
+
+  const handleSaveEditItem = async (itemId: string) => {
+    if (!activeList) return;
+    const clean = editingItemText.trim();
+    setEditingItemId(null);
+    setEditingItemText('');
+    if (!clean) return;
+    const next = lists.map((l) => {
+      if (l.id !== activeList.id) return l;
+      return {
+        ...l,
+        updatedAt: new Date().toISOString(),
+        items: l.items.map((it) => (it.id === itemId ? { ...it, label: clean } : it)),
       };
     });
     await persistLists(next);
@@ -425,6 +467,10 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
 
   const handleDeleteItem = async (itemId: string) => {
     if (!activeList) return;
+    if (editingItemId === itemId) {
+      setEditingItemId(null);
+      setEditingItemText('');
+    }
     const next = lists.map((l) => {
       if (l.id !== activeList.id) return l;
       return {
@@ -436,20 +482,95 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
     await persistLists(next);
   };
 
-  const handleCreateChecklist = async (e: React.FormEvent) => {
+  const openCreateListModal = () => {
+    setEditingListId(null);
+    setListModalTitle('');
+    setListModalIcon('backpack');
+    setIsListModalOpen(true);
+  };
+
+  const openEditListModal = (lst: ReusableChecklist) => {
+    setEditingListId(lst.id);
+    setListModalTitle(lst.title);
+    setListModalIcon(lst.icon);
+    setIsListModalOpen(true);
+  };
+
+  const handleSaveListModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newListTitle.trim()) return;
+    const cleanTitle = listModalTitle.trim();
+    if (!cleanTitle) return;
+
+    if (editingListId) {
+      const next = lists.map((l) =>
+        l.id === editingListId
+          ? {
+              ...l,
+              title: cleanTitle,
+              icon: listModalIcon,
+              updatedAt: new Date().toISOString(),
+            }
+          : l
+      );
+      setIsListModalOpen(false);
+      setEditingListId(null);
+      setListModalTitle('');
+      playTaskTick(true);
+      await persistLists(next);
+      return;
+    }
+
     const created: ReusableChecklist = {
       id: `lst_${Date.now()}`,
-      title: newListTitle.trim(),
-      icon: newListIcon,
+      title: cleanTitle,
+      icon: listModalIcon,
       updatedAt: new Date().toISOString(),
       items: [],
     };
-    setNewListTitle('');
-    setIsCreateListOpen(false);
+    setIsListModalOpen(false);
+    setListModalTitle('');
+    setDeletedListBackup(null);
     setSelectedListId(created.id);
+    playTaskTick(true);
     await persistLists([...lists, created]);
+  };
+
+  const handleConfirmDeleteList = async () => {
+    if (!listPendingDelete) return;
+    const target = listPendingDelete;
+    const idx = lists.findIndex((l) => l.id === target.id);
+    const next = lists.filter((l) => l.id !== target.id);
+
+    setListPendingDelete(null);
+    setLastBackupBeforeReset(null);
+    setEditingItemId(null);
+    setDeletedListBackup({ list: target, index: Math.max(0, idx) });
+    playTaskTick(false);
+    triggerSoftHaptic();
+
+    if (selectedListId === target.id) {
+      setSelectedListId(next[0]?.id || '');
+    }
+    await persistLists(next);
+  };
+
+  const handleUndoDeleteList = async () => {
+    if (!deletedListBackup) return;
+    const { list, index } = deletedListBackup;
+    const next = [...lists];
+    next.splice(Math.min(index, next.length), 0, list);
+    setDeletedListBackup(null);
+    setSelectedListId(list.id);
+    playTaskTick(true);
+    await persistLists(next);
+  };
+
+  const handleRestoreDefaultLists = async () => {
+    const defaults = createDefaultChecklists(language);
+    setDeletedListBackup(null);
+    setSelectedListId(defaults[0]?.id || '');
+    playTaskTick(true);
+    await persistLists(defaults);
   };
 
   const tagMeta = (tag: ChecklistTag = 'essential') => {
@@ -511,7 +632,9 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
                   {isEs ? 'Checklists Reutilizables' : 'Checklists Reutilizáveis'}
                 </h1>
                 <p className="truncate text-[9.5px] font-bold uppercase tracking-wider text-emerald-700">
-                  {isEs ? 'Todas las listas visibles • Reset 1 toque' : 'Todas as listas visíveis • Reset 1 toque'}
+                  {isEs
+                    ? 'Todas las listas visibles • Reset 1 toque'
+                    : 'Todas as listas visíveis • Reset 1 toque'}
                 </p>
               </div>
             </div>
@@ -519,7 +642,7 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
             <motion.button
               type="button"
               whileTap={{ scale: 0.94 }}
-              onClick={() => setIsCreateListOpen(true)}
+              onClick={openCreateListModal}
               className="inline-flex items-center gap-1 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 px-3 py-2 text-xs font-black text-white shadow-sm shadow-emerald-600/25 hover:opacity-95 cursor-pointer shrink-0"
             >
               <Plus className="h-4 w-4 stroke-[2.6]" />
@@ -530,80 +653,201 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
           {/* Scrollable Body */}
           <div className="flex-1 overflow-y-auto px-3.5 py-3.5">
             <div className="mx-auto max-w-xl space-y-3.5 pb-16">
-              {/* All Lists Exposed in a Responsive 2-Column Grid (Zero Hidden Horizontal Scroll!) */}
-              <div className="grid grid-cols-2 gap-2">
-                {lists.map((lst) => {
-                  const isSel = activeList?.id === lst.id;
-                  const done = lst.items.filter((x) => x.checked).length;
-                  const total = lst.items.length;
-                  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-                  const allDone = total > 0 && done === total;
+              {/* Undo Deleted List Toast Banner */}
+              <AnimatePresence>
+                {deletedListBackup && (
+                  <motion.div
+                    key="undo-deleted-list"
+                    initial={{ opacity: 0, y: -8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -8 }}
+                    className="flex items-center justify-between gap-2 rounded-2xl bg-slate-900 px-3.5 py-2.5 text-xs font-bold text-white shadow-md"
+                  >
+                    <span className="truncate">
+                      {isEs
+                        ? `Lista "${deletedListBackup.list.title}" eliminada.`
+                        : `Lista "${deletedListBackup.list.title}" excluída.`}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleUndoDeleteList}
+                        className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[10px] font-black uppercase text-white hover:bg-emerald-400 cursor-pointer"
+                      >
+                        {isEs ? 'Deshacer' : 'Desfazer'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeletedListBackup(null)}
+                        className="rounded-lg p-1 text-slate-400 hover:text-white cursor-pointer"
+                        aria-label="Fechar aviso"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
-                  return (
-                    <motion.button
-                      key={lst.id}
-                      type="button"
-                      whileHover={!reduceMotion ? { y: -1.5 } : undefined}
-                      whileTap={{ scale: 0.97 }}
-                      onClick={() => {
-                        setSelectedListId(lst.id);
-                        setStatusFilter('all');
-                        setLastBackupBeforeReset(null);
-                        playTaskTick(true);
-                      }}
-                      className={`relative isolate flex flex-col justify-between gap-2 rounded-2xl border p-3 text-left transition-all cursor-pointer overflow-hidden ${
-                        isSel
-                          ? 'border-emerald-400 bg-gradient-to-br from-emerald-100/90 via-[#E3F9EE] to-teal-100/80 shadow-md shadow-emerald-600/12 ring-2 ring-emerald-400/40'
-                          : 'border-slate-200/85 bg-white hover:border-emerald-300 shadow-2xs'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2 w-full">
-                        <span
-                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl transition-transform ${
-                            isSel
-                              ? 'bg-emerald-600 text-white shadow-xs scale-105'
-                              : 'bg-emerald-50 text-emerald-700'
-                          }`}
-                        >
-                          {renderListIcon(lst.icon, 'h-3.5 w-3.5')}
-                        </span>
+              {/* All Lists Exposed in a Responsive 2-Column Grid with Edit & Delete per Card */}
+              {lists.length > 0 ? (
+                <div className="grid grid-cols-2 gap-2">
+                  {lists.map((lst) => {
+                    const isSel = activeList?.id === lst.id;
+                    const done = lst.items.filter((x) => x.checked).length;
+                    const total = lst.items.length;
+                    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+                    const allDone = total > 0 && done === total;
 
-                        {total > 0 && (
+                    return (
+                      <motion.div
+                        key={lst.id}
+                        role="button"
+                        tabIndex={0}
+                        whileHover={!reduceMotion ? { y: -1.5 } : undefined}
+                        whileTap={{ scale: 0.98 }}
+                        onClick={() => {
+                          setSelectedListId(lst.id);
+                          setStatusFilter('all');
+                          setLastBackupBeforeReset(null);
+                          setEditingItemId(null);
+                          playTaskTick(true);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedListId(lst.id);
+                            setStatusFilter('all');
+                            setLastBackupBeforeReset(null);
+                            setEditingItemId(null);
+                          }
+                        }}
+                        className={`relative isolate flex flex-col justify-between gap-2 rounded-2xl border p-3 text-left transition-all cursor-pointer overflow-hidden select-none ${
+                          isSel
+                            ? 'border-emerald-400 bg-gradient-to-br from-emerald-100/90 via-[#E3F9EE] to-teal-100/80 shadow-md shadow-emerald-600/12 ring-2 ring-emerald-400/40'
+                            : 'border-slate-200/85 bg-white hover:border-emerald-300 shadow-2xs'
+                        }`}
+                      >
+                        {/* Top row: Icon on left, Edit + Delete buttons on right */}
+                        <div className="flex items-center justify-between gap-1.5 w-full">
                           <span
-                            className={`rounded-full px-2 py-0.5 font-mono text-[9.5px] font-black shrink-0 ${
-                              allDone
-                                ? 'bg-emerald-600 text-white'
-                                : isSel
-                                ? 'bg-emerald-700 text-white'
-                                : 'bg-slate-100 text-slate-600'
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl transition-transform ${
+                              isSel
+                                ? 'bg-emerald-600 text-white shadow-xs scale-105'
+                                : 'bg-emerald-50 text-emerald-700'
                             }`}
                           >
-                            {done}/{total}
+                            {renderListIcon(lst.icon, 'h-3.5 w-3.5')}
                           </span>
-                        )}
-                      </div>
 
-                      <div className="w-full min-w-0">
-                        <div
-                          className={`truncate text-xs font-black ${
-                            isSel ? 'text-emerald-950' : 'text-slate-800'
-                          }`}
-                        >
-                          {lst.title}
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openEditListModal(lst);
+                              }}
+                              title={isEs ? 'Editar lista' : 'Editar lista'}
+                              aria-label={isEs ? `Editar ${lst.title}` : `Editar ${lst.title}`}
+                              className={`flex h-7 w-7 items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+                                isSel
+                                  ? 'border-emerald-300/80 bg-white/80 text-emerald-800 hover:bg-white'
+                                  : 'border-slate-200/80 bg-slate-50 text-slate-500 hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700'
+                              }`}
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setListPendingDelete(lst);
+                              }}
+                              title={isEs ? 'Eliminar lista' : 'Excluir lista'}
+                              aria-label={isEs ? `Eliminar ${lst.title}` : `Excluir ${lst.title}`}
+                              className={`flex h-7 w-7 items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+                                isSel
+                                  ? 'border-rose-200/90 bg-white/80 text-rose-600 hover:bg-rose-50'
+                                  : 'border-slate-200/80 bg-slate-50 text-slate-400 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600'
+                              }`}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
                         </div>
-                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/80 border border-slate-200/50">
-                          <motion.div
-                            initial={false}
-                            animate={{ width: `${pct}%` }}
-                            transition={{ type: 'spring', stiffness: 260, damping: 24 }}
-                            className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-500"
-                          />
+
+                        {/* Title + count + mini progress bar */}
+                        <div className="w-full min-w-0">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div
+                              className={`truncate text-xs font-black ${
+                                isSel ? 'text-emerald-950' : 'text-slate-800'
+                              }`}
+                            >
+                              {lst.title}
+                            </div>
+                            {total > 0 && (
+                              <span
+                                className={`rounded-full px-1.5 py-0.5 font-mono text-[9px] font-black shrink-0 ${
+                                  allDone
+                                    ? 'bg-emerald-600 text-white'
+                                    : isSel
+                                    ? 'bg-emerald-700 text-white'
+                                    : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                {done}/{total}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/80 border border-slate-200/50">
+                            <motion.div
+                              initial={false}
+                              animate={{ width: `${pct}%` }}
+                              transition={{ type: 'spring', stiffness: 260, damping: 24 }}
+                              className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-500"
+                            />
+                          </div>
                         </div>
-                      </div>
-                    </motion.button>
-                  );
-                })}
-              </div>
+                      </motion.div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-[2rem] border border-dashed border-emerald-300 bg-white/90 p-7 text-center space-y-3 shadow-2xs">
+                  <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 border border-emerald-200">
+                    <FinzyMascot mood="calm" routineState="normal" skinId={skinId} size={44} />
+                  </div>
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-black text-slate-900">
+                      {isEs ? 'No tienes listas todavía' : 'Nenhuma lista por aqui'}
+                    </h2>
+                    <p className="text-xs font-medium text-slate-500">
+                      {isEs
+                        ? 'Crea una checklist personalizada para tu rutina o restaura las plantillas.'
+                        : 'Crie uma checklist personalizada para sua rotina ou restaure os modelos padrão.'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={openCreateListModal}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 px-4 py-2.5 text-xs font-black text-white shadow-sm hover:opacity-95 cursor-pointer"
+                    >
+                      <Plus className="h-4 w-4" />
+                      {isEs ? 'Crear primera lista' : 'Criar primeira lista'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleRestoreDefaultLists}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-black text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 cursor-pointer"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {isEs ? 'Restaurar modelos' : 'Restaurar modelos'}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {activeList && (
                 <>
@@ -869,6 +1113,7 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
                         visibleItems.map((item, idx) => {
                           const tMeta = tagMeta(item.tag);
                           const isPulsing = pulseId === item.id;
+                          const isEditingThis = editingItemId === item.id;
 
                           return (
                             <motion.div
@@ -887,8 +1132,8 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
                                 stiffness: 380,
                                 damping: 26,
                               }}
-                              whileHover={!reduceMotion ? { y: -1.5 } : undefined}
-                              whileTap={{ scale: 0.98 }}
+                              whileHover={!reduceMotion && !isEditingThis ? { y: -1.5 } : undefined}
+                              whileTap={!isEditingThis ? { scale: 0.98 } : undefined}
                               onClick={() => handleToggleItem(item.id)}
                               className={`group relative overflow-hidden flex items-center justify-between gap-2.5 rounded-2xl border p-3.5 transition-colors cursor-pointer select-none ${
                                 item.checked
@@ -925,50 +1170,106 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
                                 </motion.span>
 
                                 <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-2 flex-wrap">
-                                    <span
-                                      className={`truncate text-xs sm:text-sm font-black transition-all ${
-                                        item.checked
-                                          ? 'text-slate-400 line-through decoration-emerald-500/70 decoration-2'
-                                          : 'text-slate-900'
-                                      }`}
+                                  {isEditingThis ? (
+                                    <div
+                                      className="flex items-center gap-1.5"
+                                      onClick={(e) => e.stopPropagation()}
                                     >
-                                      {item.label}
-                                    </span>
+                                      <input
+                                        type="text"
+                                        autoFocus
+                                        value={editingItemText}
+                                        onChange={(e) => setEditingItemText(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            void handleSaveEditItem(item.id);
+                                          } else if (e.key === 'Escape') {
+                                            setEditingItemId(null);
+                                            setEditingItemText('');
+                                          }
+                                        }}
+                                        className="flex-1 min-w-0 rounded-lg border border-emerald-400 bg-white px-2.5 py-1 text-xs font-bold text-slate-900 outline-none focus:ring-2 focus:ring-emerald-500/25"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleSaveEditItem(item.id)}
+                                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                                        aria-label="Salvar item"
+                                      >
+                                        <Check className="h-3.5 w-3.5 stroke-[2.8]" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingItemId(null);
+                                          setEditingItemText('');
+                                        }}
+                                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-500 hover:bg-slate-200 cursor-pointer"
+                                        aria-label="Cancelar edição"
+                                      >
+                                        <X className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span
+                                        className={`truncate text-xs sm:text-sm font-black transition-all ${
+                                          item.checked
+                                            ? 'text-slate-400 line-through decoration-emerald-500/70 decoration-2'
+                                            : 'text-slate-900'
+                                        }`}
+                                      >
+                                        {item.label}
+                                      </span>
 
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        handleCycleItemTag(item.id);
-                                      }}
-                                      title={
-                                        isEs ? 'Cambiar etiqueta' : 'Trocar tipo do item'
-                                      }
-                                      className={`rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-wide transition-transform active:scale-95 cursor-pointer ${tMeta.cls}`}
-                                    >
-                                      {tMeta.label}
-                                    </button>
-                                  </div>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleCycleItemTag(item.id);
+                                        }}
+                                        title={isEs ? 'Cambiar etiqueta' : 'Trocar tipo do item'}
+                                        className={`rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-wide transition-transform active:scale-95 cursor-pointer ${tMeta.cls}`}
+                                      >
+                                        {tMeta.label}
+                                      </button>
+                                    </div>
+                                  )}
                                 </div>
                               </div>
 
-                              <div className="flex items-center gap-1 shrink-0">
-                                {item.checked && (
-                                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0 hidden xs:block" />
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleDeleteItem(item.id);
-                                  }}
-                                  className="rounded-xl p-1.5 text-slate-300 hover:bg-rose-50 hover:text-rose-500 transition-colors cursor-pointer"
-                                  aria-label="Excluir item"
-                                >
-                                  <Trash2 className="h-4 w-4" />
-                                </button>
-                              </div>
+                              {!isEditingThis && (
+                                <div className="flex items-center gap-0.5 shrink-0">
+                                  {item.checked && (
+                                    <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0 hidden xs:block mr-0.5" />
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleStartEditItem(item);
+                                    }}
+                                    className="rounded-xl p-1.5 text-slate-300 hover:bg-emerald-50 hover:text-emerald-600 transition-colors cursor-pointer"
+                                    aria-label={isEs ? 'Editar ítem' : 'Editar item'}
+                                    title={isEs ? 'Editar ítem' : 'Editar item'}
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDeleteItem(item.id);
+                                    }}
+                                    className="rounded-xl p-1.5 text-slate-300 hover:bg-rose-50 hover:text-rose-500 transition-colors cursor-pointer"
+                                    aria-label="Excluir item"
+                                    title={isEs ? 'Eliminar ítem' : 'Excluir item'}
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                </div>
+                              )}
                             </motion.div>
                           );
                         })
@@ -980,34 +1281,50 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
             </div>
           </div>
 
-          {/* Create Custom Reusable List Modal */}
+          {/* Create / Edit Reusable List Modal */}
           <AnimatePresence>
-            {isCreateListOpen && (
+            {isListModalOpen && (
               <div className="fixed inset-0 z-[75] flex items-end sm:items-center justify-center p-0 sm:p-4">
                 <motion.div
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
-                  onClick={() => setIsCreateListOpen(false)}
+                  onClick={() => {
+                    setIsListModalOpen(false);
+                    setEditingListId(null);
+                  }}
                   className="absolute inset-0 bg-slate-900/50 backdrop-blur-xs"
                 />
                 <motion.form
                   initial={{ opacity: 0, y: 32 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: 32 }}
-                  onSubmit={handleCreateChecklist}
+                  onSubmit={handleSaveListModal}
                   className="relative z-10 w-full max-w-sm rounded-t-[2rem] sm:rounded-[2rem] bg-white p-5 shadow-2xl space-y-4"
                 >
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
-                      <ListChecks className="h-4 w-4 text-emerald-600" />
+                      {editingListId ? (
+                        <Pencil className="h-4 w-4 text-emerald-600" />
+                      ) : (
+                        <ListChecks className="h-4 w-4 text-emerald-600" />
+                      )}
                       <h3 className="text-sm font-black text-slate-900">
-                        {isEs ? 'Nueva Checklist Reutilizable' : 'Nova Checklist Reutilizável'}
+                        {editingListId
+                          ? isEs
+                            ? 'Editar Lista'
+                            : 'Editar Lista'
+                          : isEs
+                          ? 'Nueva Checklist Reutilizable'
+                          : 'Nova Checklist Reutilizável'}
                       </h3>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setIsCreateListOpen(false)}
+                      onClick={() => {
+                        setIsListModalOpen(false);
+                        setEditingListId(null);
+                      }}
                       className="rounded-xl p-1 text-slate-400 hover:bg-slate-100 cursor-pointer"
                     >
                       <X className="h-4 w-4" />
@@ -1017,8 +1334,9 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
                   <input
                     type="text"
                     required
-                    value={newListTitle}
-                    onChange={(e) => setNewListTitle(e.target.value)}
+                    autoFocus
+                    value={listModalTitle}
+                    onChange={(e) => setListModalTitle(e.target.value)}
                     placeholder={
                       isEs ? 'Ej: Gimnasio, Playa, Trabajo' : 'Ex: Academia, Praia, Turno'
                     }
@@ -1034,9 +1352,9 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
                         <button
                           key={ic}
                           type="button"
-                          onClick={() => setNewListIcon(ic)}
+                          onClick={() => setListModalIcon(ic)}
                           className={`flex h-10 w-10 items-center justify-center rounded-xl border transition-all cursor-pointer ${
-                            newListIcon === ic
+                            listModalIcon === ic
                               ? 'border-emerald-600 bg-emerald-50 text-emerald-700 shadow-2xs'
                               : 'border-slate-200 bg-white text-slate-500'
                           }`}
@@ -1051,9 +1369,69 @@ export const SmartChecklistView: React.FC<SmartChecklistViewProps> = ({
                     type="submit"
                     className="w-full rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-500 py-3 text-xs font-black uppercase tracking-wider text-white shadow-md hover:opacity-95 cursor-pointer"
                   >
-                    {isEs ? 'Crear Lista' : 'Criar Lista'}
+                    {editingListId
+                      ? isEs
+                        ? 'Guardar Cambios'
+                        : 'Salvar Alterações'
+                      : isEs
+                      ? 'Crear Lista'
+                      : 'Criar Lista'}
                   </button>
                 </motion.form>
+              </div>
+            )}
+          </AnimatePresence>
+
+          {/* Delete List Confirmation Modal */}
+          <AnimatePresence>
+            {listPendingDelete && (
+              <div className="fixed inset-0 z-[76] flex items-end sm:items-center justify-center p-0 sm:p-4">
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => setListPendingDelete(null)}
+                  className="absolute inset-0 bg-slate-900/50 backdrop-blur-xs"
+                />
+                <motion.div
+                  initial={{ opacity: 0, y: 28, scale: 0.96 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 28, scale: 0.96 }}
+                  className="relative z-10 w-full max-w-sm rounded-t-[2rem] sm:rounded-[2rem] bg-white p-5 shadow-2xl space-y-4"
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-rose-50 text-rose-600 border border-rose-200">
+                      <Trash2 className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-black text-slate-900">
+                        {isEs ? '¿Eliminar esta lista?' : 'Excluir esta lista?'}
+                      </h3>
+                      <p className="mt-0.5 text-xs font-medium text-slate-500 leading-snug">
+                        {isEs
+                          ? `Se eliminará "${listPendingDelete.title}" con ${listPendingDelete.items.length} ítems.`
+                          : `A lista "${listPendingDelete.title}" (${listPendingDelete.items.length} itens) será removida.`}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setListPendingDelete(null)}
+                      className="rounded-2xl border border-slate-200 bg-slate-50 py-2.5 text-xs font-black text-slate-600 hover:bg-slate-100 cursor-pointer"
+                    >
+                      {isEs ? 'Cancelar' : 'Cancelar'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleConfirmDeleteList()}
+                      className="rounded-2xl bg-rose-600 py-2.5 text-xs font-black uppercase tracking-wider text-white shadow-sm hover:bg-rose-700 cursor-pointer"
+                    >
+                      {isEs ? 'Eliminar' : 'Excluir'}
+                    </button>
+                  </div>
+                </motion.div>
               </div>
             )}
           </AnimatePresence>
