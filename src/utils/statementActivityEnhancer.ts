@@ -74,7 +74,13 @@ interface CachedAdjustment {
   amountDelta: number;
   date: string;
   createdAt: string;
-  actionType?: 'deleted' | 'unchecked' | 'manual';
+  actionType?:
+    | 'deleted'
+    | 'unchecked'
+    | 'manual'
+    | 'zeroed'
+    | 'account_deleted'
+    | 'account_created';
   sourceKind?: 'bill' | 'income' | 'expense' | 'account';
   sourceId?: string;
   sourceName?: string;
@@ -99,9 +105,15 @@ let seededBills = false;
 let seededIncomes = false;
 let seededExpenses = false;
 let seededStatuses = false;
+let seededTransfers = false;
+let seededSavingsTx = false;
 
 // Deduplication guard so deleting a bill + its monthly_status never logs twice
 const recentEventKeys = new Map<string, number>();
+
+// Track recent financial movements (from bills, incomes, expenses, transfers, savings)
+// so we don't misclassify their side-effect account balance changes as manual adjustments
+const recentExplainedDeltas: Array<{ absAmount: number; ts: number }> = [];
 
 function sanitizePayload<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
@@ -141,13 +153,57 @@ function formatMonthShort(yyyyMm?: string): string {
 
 function markEventKey(key: string): boolean {
   const now = Date.now();
-  // Prune old keys
   for (const [k, ts] of recentEventKeys.entries()) {
     if (now - ts > 12000) recentEventKeys.delete(k);
   }
   if (recentEventKeys.has(key)) return false;
   recentEventKeys.set(key, now);
   return true;
+}
+
+function noteExplainedDelta(amount: number) {
+  const absAmount = Math.round(Math.abs(Number(amount) || 0) * 100) / 100;
+  if (absAmount < 0.01) return;
+  const now = Date.now();
+  recentExplainedDeltas.push({ absAmount, ts: now });
+  while (recentExplainedDeltas.length > 40) {
+    recentExplainedDeltas.shift();
+  }
+}
+
+function isDeltaRecentlyExplained(delta: number): boolean {
+  const absDelta = Math.round(Math.abs(delta) * 100) / 100;
+  const now = Date.now();
+  return recentExplainedDeltas.some(
+    (entry) => now - entry.ts <= 6000 && Math.abs(entry.absAmount - absDelta) < 0.05
+  );
+}
+
+function hasRecentAdjustmentForAccount(accountId: string, delta: number): boolean {
+  const now = Date.now();
+  for (const adj of adjustmentsMap.values()) {
+    if (adj.accountId !== accountId) continue;
+    if (Math.abs((Number(adj.amountDelta) || 0) - delta) >= 0.05) continue;
+    const createdMs = new Date(adj.createdAt || '').getTime();
+    if (!Number.isNaN(createdMs) && now - createdMs <= 12000) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function appendAdjustmentToLocalCache(uid: string, adj: CachedAdjustment) {
+  try {
+    const key = `mc_acc_${uid}_adjustments`;
+    const raw = localStorage.getItem(key);
+    const list: CachedAdjustment[] = raw ? JSON.parse(raw) : [];
+    const next = Array.isArray(list)
+      ? [adj, ...list.filter((item) => item.id !== adj.id)]
+      : [adj];
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
 }
 
 function getAccountById(accountId?: string): CachedAccount | null {
@@ -198,9 +254,11 @@ async function recordBalanceMovementInStatement(params: {
   if (Math.abs(delta) < 0.01) return;
   if (!markEventKey(params.dedupKey)) return;
 
+  noteExplainedDelta(delta);
+
   const acc = getAccountById(params.accountId);
   const realAccountName = acc?.name || 'Conta';
-  const currency: CurrencyCode = acc?.currency || 'ARS';
+  const currency: CurrencyCode = (acc?.currency || 'ARS') as CurrencyCode;
   const currentBal = Number(acc?.currentBalance ?? 0);
   const now = new Date();
   const adjustmentId = `adj_rev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -233,6 +291,9 @@ async function recordBalanceMovementInStatement(params: {
     sourceMonth: params.sourceMonth || '',
   };
 
+  adjustmentsMap.set(adjustmentId, payload);
+  appendAdjustmentToLocalCache(uid, payload);
+
   try {
     await setDoc(
       doc(db, 'users', uid, 'account_adjustments', adjustmentId),
@@ -243,8 +304,94 @@ async function recordBalanceMovementInStatement(params: {
   }
 }
 
+async function recordDirectAccountMovementInStatement(params: {
+  dedupKey: string;
+  actionType: 'zeroed' | 'manual' | 'account_deleted' | 'account_created';
+  account: CachedAccount;
+  previousBalance: number;
+  newBalance: number;
+}) {
+  const uid = currentUid || auth.currentUser?.uid;
+  if (!uid) return;
+  const delta = Math.round((params.newBalance - params.previousBalance) * 100) / 100;
+  if (Math.abs(delta) < 0.01) return;
+  if (!markEventKey(params.dedupKey)) return;
+
+  const now = new Date();
+  const adjustmentId = `adj_acc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const currency: CurrencyCode = (params.account.currency || 'ARS') as CurrencyCode;
+
+  const displayLabel =
+    params.actionType === 'zeroed'
+      ? `Conta zerada • ${params.account.name}`
+      : params.actionType === 'account_deleted'
+      ? `Conta excluída • ${params.account.name}`
+      : params.actionType === 'account_created'
+      ? `Nova conta • ${params.account.name}`
+      : params.account.name;
+
+  const payload: CachedAdjustment & { userId: string } = {
+    id: adjustmentId,
+    userId: uid,
+    accountId: params.account.id,
+    accountName: displayLabel,
+    realAccountName: params.account.name,
+    currency,
+    previousBalance: params.previousBalance,
+    newBalance: params.newBalance,
+    amountDelta: delta,
+    date: formatLocalDateYYYYMMDD(now),
+    createdAt: now.toISOString(),
+    actionType: params.actionType,
+    sourceKind: 'account',
+    sourceId: params.account.id,
+    sourceName: params.account.name,
+  };
+
+  adjustmentsMap.set(adjustmentId, payload);
+  appendAdjustmentToLocalCache(uid, payload);
+
+  try {
+    await setDoc(
+      doc(db, 'users', uid, 'account_adjustments', adjustmentId),
+      sanitizePayload(payload)
+    );
+  } catch (err) {
+    console.warn('[statementActivityEnhancer] Could not record account movement:', err);
+  }
+}
+
+function handleDirectAccountBalanceChange(prev: CachedAccount, next: CachedAccount) {
+  const delta = Math.round((next.currentBalance - prev.currentBalance) * 100) / 100;
+  if (Math.abs(delta) < 0.01) return;
+
+  const isZeroing = prev.currentBalance !== 0 && Math.abs(next.currentBalance) < 0.0001;
+
+  // Wait briefly so any companion write (useAccounts adjustment, bill/income/expense/transfer/saving) arrives first
+  window.setTimeout(() => {
+    if (hasRecentAdjustmentForAccount(next.id, delta)) {
+      enhanceStatementRowsInDOM();
+      return;
+    }
+    if (!isZeroing && isDeltaRecentlyExplained(delta)) {
+      return;
+    }
+    // Even if zeroing happened by paying a bill/expense of the exact remaining balance, don't duplicate
+    if (isZeroing && isDeltaRecentlyExplained(delta)) {
+      return;
+    }
+
+    void recordDirectAccountMovementInStatement({
+      dedupKey: `acc_bal_${next.id}_${prev.currentBalance}_${next.currentBalance}`,
+      actionType: isZeroing ? 'zeroed' : 'manual',
+      account: next,
+      previousBalance: prev.currentBalance,
+      newBalance: next.currentBalance,
+    });
+  }, 850);
+}
+
 function handleBillRemoved(bill: CachedBill) {
-  // Find all completed months for this bill
   const completedForBill: CachedStatus[] = [];
   for (const st of statusMap.values()) {
     if (st.itemType === 'bill' && st.itemId === bill.id && st.isCompleted) {
@@ -273,7 +420,6 @@ function handleBillRemoved(bill: CachedBill) {
 }
 
 function handleBillModified(prev: CachedBill, next: CachedBill) {
-  // Detect single-month deletion via exceptions[month].isDeleted or excludedMonths
   const prevExcluded = new Set(prev.excludedMonths || []);
   const nextExcluded = new Set(next.excludedMonths || []);
   const newlyDeletedMonths = new Set<string>();
@@ -401,8 +547,6 @@ function handleExpenseRemoved(expense: CachedExpense) {
 
 function handleStatusReverted(prevStatus: CachedStatus, wasRemoved: boolean) {
   if (!prevStatus.isCompleted) return;
-  // Delay slightly so if the parent bill/income is also being deleted in the same batch,
-  // the parent deletion handler records "Exclusão de ..." with the exact dedupKey first.
   window.setTimeout(() => {
     const key = `${prevStatus.itemType}_${prevStatus.itemId}_${prevStatus.month}`;
     if (recentEventKeys.has(key)) return;
@@ -476,7 +620,6 @@ function parseDisplayedAmount(text: string): number {
     .trim();
   if (!cleaned) return 0;
 
-  // Handle both "1.234,56" (pt/es) and "1234.56" (en)
   const lastComma = cleaned.lastIndexOf(',');
   const lastDot = cleaned.lastIndexOf('.');
   let normalized = cleaned;
@@ -623,10 +766,7 @@ function highlightAndOpenItemByTitle(title: string) {
   if (!targetNorm) return;
 
   const tryLocate = (attempt: number) => {
-    const sections = document.querySelectorAll('section, main, div');
     let bestCard: HTMLElement | null = null;
-
-    // Look for text nodes or titles inside list cards (excluding header/nav/modals)
     const titleEls = document.querySelectorAll<HTMLElement>(
       'p.font-black, p.font-bold, h4, span.font-bold, span.font-black'
     );
@@ -639,7 +779,6 @@ function highlightAndOpenItemByTitle(title: string) {
         const card =
           (el.closest('.rounded-2xl, .rounded-3xl, [class*="rounded-"]') as HTMLElement | null) ||
           el;
-        // Skip the tab bar or summary cards
         if (card.querySelector('h3')?.textContent?.toLowerCase().includes('extrato')) continue;
         bestCard = card;
         break;
@@ -664,11 +803,11 @@ function highlightAndOpenItemByTitle(title: string) {
       bestCard!.style.transition = prevTransition;
     }, 1800);
 
-    // Click the card (or its edit button if present) to open the corresponding record
     window.setTimeout(() => {
       const clickableTitle =
-        bestCard!.querySelector<HTMLElement>('[role="button"], button[title*="Edit"], button[title*="Editar"]') ||
-        bestCard!;
+        bestCard!.querySelector<HTMLElement>(
+          '[role="button"], button[title*="Edit"], button[title*="Editar"]'
+        ) || bestCard!;
       clickableTitle.click();
     }, 260);
   };
@@ -676,7 +815,18 @@ function highlightAndOpenItemByTitle(title: string) {
   window.setTimeout(() => tryLocate(0), 140);
 }
 
-function openDeletedMovementModal(adj: CachedAdjustment) {
+function isZeroingAdjustment(adj: CachedAdjustment): boolean {
+  if (adj.actionType === 'zeroed') return true;
+  const dNorm = normalizeText(adj.accountName || '');
+  if (dNorm.startsWith('conta zerada')) return true;
+  return (
+    !adj.actionType &&
+    Number(adj.newBalance) === 0 &&
+    Math.abs(Number(adj.previousBalance || 0)) >= 0.01
+  );
+}
+
+function openAdjustmentDetailModal(adj: CachedAdjustment) {
   closeDetailOverlay();
 
   const overlay = document.createElement('div');
@@ -698,18 +848,24 @@ function openDeletedMovementModal(adj: CachedAdjustment) {
 
   const isIn = adj.amountDelta > 0;
   const sign = isIn ? '+' : '−';
-  const kindTitle =
-    adj.actionType === 'deleted'
-      ? adj.sourceKind === 'bill'
-        ? 'Fatura excluída (Estorno)'
-        : adj.sourceKind === 'expense'
-        ? 'Despesa excluída (Estorno)'
-        : 'Receita excluída (Estorno)'
-      : adj.actionType === 'unchecked'
-      ? adj.sourceKind === 'bill'
-        ? 'Pagamento de fatura desmarcado'
-        : 'Recebimento desmarcado'
-      : 'Ajuste manual de saldo';
+  const isZeroed = isZeroingAdjustment(adj);
+  const kindTitle = isZeroed
+    ? 'Conta zerada'
+    : adj.actionType === 'account_deleted'
+    ? 'Conta excluída'
+    : adj.actionType === 'account_created'
+    ? 'Nova conta (Saldo inicial)'
+    : adj.actionType === 'deleted'
+    ? adj.sourceKind === 'bill'
+      ? 'Fatura excluída (Estorno)'
+      : adj.sourceKind === 'expense'
+      ? 'Despesa excluída (Estorno)'
+      : 'Receita excluída (Estorno)'
+    : adj.actionType === 'unchecked'
+    ? adj.sourceKind === 'bill'
+      ? 'Pagamento de fatura desmarcado'
+      : 'Recebimento desmarcado'
+    : 'Ajuste manual de saldo';
 
   const dateFormatted = adj.date
     ? new Date(`${adj.date}T12:00:00`).toLocaleDateString('pt-BR', {
@@ -737,6 +893,17 @@ function openDeletedMovementModal(adj: CachedAdjustment) {
       ? 'Ver Receitas'
       : 'Ver Contas';
 
+  const currency = adj.currency || 'ARS';
+  const balanceTransitionHtml =
+    adj.previousBalance !== undefined && adj.newBalance !== undefined
+      ? `<div style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-radius:14px;background:#f8fafc;border:1px solid #e2e8f0;font-size:11.5px;font-weight:800;color:#334155;">
+          <span>Saldo da conta:</span>
+          <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
+            ${escapeHtml(formatCurrency(adj.previousBalance, currency))} → <strong style="color:#0f172a;">${escapeHtml(formatCurrency(adj.newBalance, currency))}</strong>
+          </span>
+        </div>`
+      : '';
+
   card.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 20px;background:${
       isIn
@@ -760,31 +927,37 @@ function openDeletedMovementModal(adj: CachedAdjustment) {
       };border:1px solid ${isIn ? '#a7f3d0' : '#fecdd3'};display:flex;align-items:center;justify-content:space-between;gap:10px;">
         <div style="min-width:0;">
           <div style="font-size:13.5px;font-weight:900;color:#0f172a;word-break:break-word;">
-            ${escapeHtml(adj.sourceName || adj.accountName)}
+            ${escapeHtml(adj.sourceName || adj.realAccountName || adj.accountName)}
           </div>
           <div style="font-size:11px;font-weight:700;color:#475569;margin-top:2px;">
             ${escapeHtml(
               [
                 adj.sourceCategory,
                 adj.sourceMonth ? `Mês ref.: ${formatMonthShort(adj.sourceMonth)}` : '',
-                adj.realAccountName || '',
+                adj.realAccountName && adj.realAccountName !== adj.sourceName
+                  ? adj.realAccountName
+                  : '',
               ]
                 .filter(Boolean)
-                .join(' · ')
+                .join(' · ') || 'Movimentação de conta'
             )}
           </div>
         </div>
         <div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:16px;font-weight:900;color:${
           isIn ? '#047857' : '#be123c'
         };white-space:nowrap;">
-          ${sign}${escapeHtml(formatCurrency(Math.abs(adj.amountDelta), adj.currency || 'ARS'))}
+          ${sign}${escapeHtml(formatCurrency(Math.abs(adj.amountDelta), currency))}
         </div>
       </div>
+
+      ${balanceTransitionHtml}
 
       <div style="font-size:11.5px;font-weight:600;color:#64748b;line-height:1.45;">
         Movimentação registrada em <strong>${escapeHtml(dateFormatted)}</strong>.${
           adj.actionType === 'deleted'
             ? ' O lançamento original foi excluído e o saldo da conta foi atualizado automaticamente.'
+            : isZeroed
+            ? ' O saldo desta conta foi zerado manualmente.'
             : ''
         }
       </div>
@@ -825,6 +998,24 @@ function openDeletedMovementModal(adj: CachedAdjustment) {
   document.body.appendChild(overlay);
 }
 
+function findMatchingAdjustment(detailText: string, parsedAmt: number): CachedAdjustment | null {
+  const detailNorm = normalizeText(detailText);
+  return (
+    Array.from(adjustmentsMap.values()).find((adj) => {
+      const sameAmt = Math.abs(Math.abs(adj.amountDelta) - parsedAmt) < 0.05;
+      if (!sameAmt) return false;
+      const adjNameNorm = normalizeText(adj.accountName);
+      const realAccNorm = normalizeText(adj.realAccountName || '');
+      return (
+        !detailNorm ||
+        adjNameNorm.includes(detailNorm.slice(0, 24)) ||
+        detailNorm.includes(adjNameNorm.slice(0, 24)) ||
+        (realAccNorm && detailNorm.includes(realAccNorm))
+      );
+    }) || null
+  );
+}
+
 async function handleStatementRowClick(rowEl: HTMLElement) {
   const titleEl = rowEl.querySelector<HTMLElement>('p.font-black');
   const detailEl = rowEl.querySelector<HTMLElement>('p.mt-0\\.5');
@@ -837,22 +1028,19 @@ async function handleStatementRowClick(rowEl: HTMLElement) {
   const isIn = amountText.trim().startsWith('+');
   const isOut = amountText.trim().startsWith('−') || amountText.trim().startsWith('-');
   const titleNorm = normalizeText(titleText);
-  const detailNorm = normalizeText(detailText);
 
-  // 1. Check if it's an Adjustment / Deletion / Reversal entry
+  // 1. Adjustment / Zeroed Account / Deletion / Reversal entry
   if (
     titleNorm.includes('ajuste de saldo') ||
+    titleNorm.includes('conta zerada') ||
+    titleNorm.includes('conta excluida') ||
+    titleNorm.includes('nova conta') ||
     titleNorm.includes('exclusao') ||
     titleNorm.includes('estorno')
   ) {
-    const matchedAdj = Array.from(adjustmentsMap.values()).find((adj) => {
-      const sameAmt = Math.abs(Math.abs(adj.amountDelta) - parsedAmt) < 0.05;
-      const sameDetail =
-        detailNorm && normalizeText(adj.accountName).includes(detailNorm.slice(0, 24));
-      return sameAmt && sameDetail;
-    });
+    const matchedAdj = findMatchingAdjustment(detailText, parsedAmt);
     if (matchedAdj) {
-      openDeletedMovementModal(matchedAdj);
+      openAdjustmentDetailModal(matchedAdj);
       return;
     }
     clickBottomNavAccounts();
@@ -881,7 +1069,6 @@ async function handleStatementRowClick(rowEl: HTMLElement) {
         matchedIncome.startMonth ||
         (matchedIncome.expectedDate || '').slice(0, 7) ||
         undefined;
-      // Check if there is a completed status for this income matching the amount
       const matchedStatus = Array.from(statusMap.values()).find(
         (s) =>
           s.itemType === 'income' &&
@@ -942,7 +1129,6 @@ async function handleStatementRowClick(rowEl: HTMLElement) {
 function enhanceStatementRowsInDOM() {
   if (typeof document === 'undefined') return;
 
-  // Locate the "Extrato de movimentações" section
   const headings = document.querySelectorAll<HTMLHeadingElement>('h3');
   let statementSection: HTMLElement | null = null;
   for (const h of Array.from(headings)) {
@@ -959,14 +1145,18 @@ function enhanceStatementRowsInDOM() {
   );
 
   for (const row of Array.from(rows)) {
-    // Upgrade generic "Ajuste de saldo" title to descriptive title for deletions/estornos
     const titleEl = row.querySelector<HTMLElement>('p.font-black');
     const detailEl = row.querySelector<HTMLElement>('p.mt-0\\.5');
+    const amountEl = row.querySelector<HTMLElement>('.font-mono-numbers');
+
     if (titleEl && detailEl) {
       const tNorm = normalizeText(titleEl.textContent || '');
       const dText = (detailEl.textContent || '').trim();
       const dNorm = normalizeText(dText);
+      const parsedAmt = parseDisplayedAmount(amountEl?.textContent || '');
+
       if (tNorm === 'ajuste de saldo') {
+        const matchedAdj = findMatchingAdjustment(dText, parsedAmt);
         if (dNorm.startsWith('exclusao de fatura')) {
           titleEl.textContent = 'Estorno • Fatura excluída';
         } else if (dNorm.startsWith('exclusao de despesa')) {
@@ -977,6 +1167,21 @@ function enhanceStatementRowsInDOM() {
           titleEl.textContent = 'Estorno • Fatura desmarcada';
         } else if (dNorm.startsWith('estorno de receita')) {
           titleEl.textContent = 'Estorno • Receita desmarcada';
+        } else if (
+          dNorm.startsWith('conta zerada') ||
+          (matchedAdj && isZeroingAdjustment(matchedAdj))
+        ) {
+          titleEl.textContent = 'Conta zerada';
+        } else if (
+          dNorm.startsWith('conta excluida') ||
+          matchedAdj?.actionType === 'account_deleted'
+        ) {
+          titleEl.textContent = 'Conta excluída';
+        } else if (
+          dNorm.startsWith('nova conta') ||
+          matchedAdj?.actionType === 'account_created'
+        ) {
+          titleEl.textContent = 'Nova conta • Saldo inicial';
         }
       }
     }
@@ -984,7 +1189,8 @@ function enhanceStatementRowsInDOM() {
     if (row.getAttribute(BOUND_ROW_ATTR) === '1') continue;
     row.setAttribute(BOUND_ROW_ATTR, '1');
     row.style.cursor = 'pointer';
-    row.style.transition = 'transform 160ms ease, border-color 160ms ease, background-color 160ms ease';
+    row.style.transition =
+      'transform 160ms ease, border-color 160ms ease, background-color 160ms ease';
     row.setAttribute('role', 'button');
     row.setAttribute('tabindex', '0');
 
@@ -1022,39 +1228,82 @@ function clearListeners() {
   expensesMap.clear();
   statusMap.clear();
   adjustmentsMap.clear();
+  recentExplainedDeltas.length = 0;
   seededAccounts = false;
   seededBills = false;
   seededIncomes = false;
   seededExpenses = false;
   seededStatuses = false;
+  seededTransfers = false;
+  seededSavingsTx = false;
 }
 
 function attachListenersForUser(uid: string) {
   clearListeners();
   currentUid = uid;
 
-  // 1. Accounts
+  // 1. Accounts (detects zeroing, manual balance edits, account deletions, and new accounts with balance)
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'accounts'),
       (snap) => {
-        accountsMap.clear();
-        snap.forEach((d) => {
-          const data = d.data() as any;
-          accountsMap.set(d.id, {
-            id: d.id,
-            name: String(data.name || ''),
-            currency: (data.currency || 'ARS') as CurrencyCode,
-            currentBalance: Number(data.currentBalance ?? data.initialBalance ?? 0) || 0,
+        if (!seededAccounts) {
+          snap.forEach((d) => {
+            const data = d.data() as any;
+            accountsMap.set(d.id, {
+              id: d.id,
+              name: String(data.name || ''),
+              currency: (data.currency || 'ARS') as CurrencyCode,
+              currentBalance: Number(data.currentBalance ?? data.initialBalance ?? 0) || 0,
+            });
           });
-        });
-        seededAccounts = true;
+          seededAccounts = true;
+          return;
+        }
+
+        for (const change of snap.docChanges()) {
+          const id = change.doc.id;
+          const prev = accountsMap.get(id);
+          if (change.type === 'removed') {
+            accountsMap.delete(id);
+            if (prev && Math.abs(prev.currentBalance) >= 0.01) {
+              void recordDirectAccountMovementInStatement({
+                dedupKey: `acc_del_${id}`,
+                actionType: 'account_deleted',
+                account: prev,
+                previousBalance: prev.currentBalance,
+                newBalance: 0,
+              });
+            }
+          } else {
+            const data = change.doc.data() as any;
+            const next: CachedAccount = {
+              id,
+              name: String(data.name || ''),
+              currency: (data.currency || 'ARS') as CurrencyCode,
+              currentBalance: Number(data.currentBalance ?? data.initialBalance ?? 0) || 0,
+            };
+            accountsMap.set(id, next);
+
+            if (change.type === 'added' && Math.abs(next.currentBalance) >= 0.01) {
+              void recordDirectAccountMovementInStatement({
+                dedupKey: `acc_add_${id}`,
+                actionType: 'account_created',
+                account: next,
+                previousBalance: 0,
+                newBalance: next.currentBalance,
+              });
+            } else if (change.type === 'modified' && prev) {
+              handleDirectAccountBalanceChange(prev, next);
+            }
+          }
+        }
       },
       () => {}
     )
   );
 
-  // 2. Account Adjustments (for click detail modal)
+  // 2. Account Adjustments
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'account_adjustments'),
@@ -1069,7 +1318,44 @@ function attachListenersForUser(uid: string) {
     )
   );
 
-  // 3. Monthly Status
+  // 3. Transfers (mark deltas explained so transfer balance updates never trigger manual adjustment fallback)
+  unsubs.push(
+    onSnapshot(
+      collection(db, 'users', uid, 'account_transfers'),
+      (snap) => {
+        if (!seededTransfers) {
+          seededTransfers = true;
+          return;
+        }
+        for (const change of snap.docChanges()) {
+          const data = change.doc.data() as any;
+          if (data?.amount) noteExplainedDelta(Number(data.amount));
+        }
+      },
+      () => {}
+    )
+  );
+
+  // 4. Saving Transactions (mark deltas explained)
+  unsubs.push(
+    onSnapshot(
+      collection(db, 'users', uid, 'saving_transactions'),
+      (snap) => {
+        if (!seededSavingsTx) {
+          seededSavingsTx = true;
+          return;
+        }
+        for (const change of snap.docChanges()) {
+          const data = change.doc.data() as any;
+          const amt = Number(data?.baseAmountARS ?? data?.amount ?? 0);
+          if (amt) noteExplainedDelta(amt);
+        }
+      },
+      () => {}
+    )
+  );
+
+  // 5. Monthly Status
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'monthly_status'),
@@ -1087,12 +1373,22 @@ function attachListenersForUser(uid: string) {
           const prev = statusMap.get(id);
           if (change.type === 'removed') {
             statusMap.delete(id);
+            if (prev?.amount) noteExplainedDelta(prev.amount);
             if (prev && prev.isCompleted) {
               handleStatusReverted(prev, true);
             }
           } else {
             const next: CachedStatus = { ...(change.doc.data() as any), id };
             statusMap.set(id, next);
+            if (next.amount) {
+              noteExplainedDelta(next.amount);
+            } else if (next.itemType === 'bill') {
+              const b = billsMap.get(next.itemId);
+              if (b) noteExplainedDelta(Number(b.exceptions?.[next.month]?.amount ?? b.amount));
+            } else if (next.itemType === 'income') {
+              const inc = incomesMap.get(next.itemId);
+              if (inc) noteExplainedDelta(Number(inc.exceptions?.[next.month]?.amount ?? inc.amount));
+            }
             if (change.type === 'modified' && prev?.isCompleted && !next.isCompleted) {
               handleStatusReverted(prev, false);
             }
@@ -1103,7 +1399,7 @@ function attachListenersForUser(uid: string) {
     )
   );
 
-  // 4. Bills
+  // 6. Bills
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'bills'),
@@ -1137,7 +1433,7 @@ function attachListenersForUser(uid: string) {
     )
   );
 
-  // 5. Incomes
+  // 7. Incomes
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'incomes'),
@@ -1171,7 +1467,7 @@ function attachListenersForUser(uid: string) {
     )
   );
 
-  // 6. Expenses
+  // 8. Expenses
   unsubs.push(
     onSnapshot(
       collection(db, 'users', uid, 'expenses'),
@@ -1189,11 +1485,17 @@ function attachListenersForUser(uid: string) {
           const prev = expensesMap.get(id);
           if (change.type === 'removed') {
             expensesMap.delete(id);
+            if (prev?.amount) noteExplainedDelta(prev.amount);
             if (prev && seededAccounts) {
               handleExpenseRemoved(prev);
             }
           } else {
-            expensesMap.set(id, { ...(change.doc.data() as any), id });
+            const next: CachedExpense = { ...(change.doc.data() as any), id };
+            expensesMap.set(id, next);
+            if (next.amount) noteExplainedDelta(next.amount);
+            if (prev?.amount && Math.abs(next.amount - prev.amount) >= 0.01) {
+              noteExplainedDelta(next.amount - prev.amount);
+            }
           }
         }
       },
