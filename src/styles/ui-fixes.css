@@ -89,3 +89,73 @@ button.fixed.md\:hidden.bottom-4.right-4.z-40.bg-gradient-to-tr.from-emerald-600
 .glass-modal input[type="date"] {
   min-height: 48px;
 }
+
+/* Interactive Home Tab Bar animations & full-height docking anchor */
+.sf-tab-bar-enhanced button {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms ease,
+    background-color 220ms ease,
+    color 200ms ease;
+}
+
+@keyframes sfTabActivePop {
+  0% { transform: scale(0.94); }
+  55% { transform: scale(1.045); }
+  100% { transform: scale(1); }
+}
+
+.sf-tab-active-pop {
+  animation: sfTabActivePop 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sf-tab-panel-anchor {
+  min-height: calc(100dvh - 175px);
+}
+
+@keyframes sfTabPanelReveal {
+  0% {
+    opacity: 0.25;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.sf-tab-panel-reveal {
+  animation: sfTabPanelReveal 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Soft, elegant red pulsing alert for "Atrasadas (N)" filter tab when N > 0 */
+@keyframes sfOverdueRedPulse {
+  0%, 100% {
+    background: linear-gradient(135deg, #ef4444 0%, #e11d48 100%);
+    box-shadow: 0 2px 10px rgba(225, 29, 72, 0.32), 0 0 0 0 rgba(244, 63, 94, 0.48);
+    transform: scale(1);
+  }
+  50% {
+    background: linear-gradient(135deg, #f43f5e 0%, #dc2626 100%);
+    box-shadow: 0 4px 18px rgba(225, 29, 72, 0.52), 0 0 0 6px rgba(244, 63, 94, 0);
+    transform: scale(1.03);
+  }
+}
+
+.sf-overdue-pulse-btn {
+  background: linear-gradient(135deg, #ef4444 0%, #e11d48 100%) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(254, 205, 211, 0.7) !important;
+  animation: sfOverdueRedPulse 2.1s ease-in-out infinite !important;
+  will-change: transform, box-shadow;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-tab-active-pop,
+  .sf-tab-panel-reveal {
+    animation: none !important;
+  }
+  .sf-overdue-pulse-btn {
+    animation: none !important;
+    box-shadow: 0 2px 10px rgba(225, 29, 72, 0.35) !important;
+  }
+}
