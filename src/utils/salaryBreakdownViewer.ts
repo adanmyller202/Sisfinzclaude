@@ -31,6 +31,8 @@ import { getCurrentMonthStr, shiftMonthStr } from './finance';
 const LOCAL_JOBS_PREFIX = 'sisfinz_labor_jobs_v1_';
 const PARTIAL_STORE_KEY = 'sisfinz_partial_income_state_v1';
 const BADGE_CLASS = 'sisfinz-salary-breakdown-chip';
+const PARTIAL_BADGE_CLASS = 'sisfinz-partial-income-badge';
+const TOTAL_BADGE_CLASS = 'sisfinz-partial-total-badge';
 const OVERLAY_ID = 'sisfinz-salary-breakdown-overlay';
 const EDITOR_OVERLAY_ID = 'sisfinz-salary-editor-overlay';
 
@@ -601,7 +603,6 @@ async function persistUpdatedJobAndSyncIncome(params: {
         currency: stamped.currency,
       });
 
-      // Trigger local UI refresh for partial badges
       try {
         window.dispatchEvent(new Event('storage'));
       } catch {
@@ -647,13 +648,6 @@ function resolveItemIdForSeparatedIncome(
 /**
  * Bidirectional source-of-truth reconciliation between live `users/{uid}/incomes`
  * and `job.monthOverrides[month].receivedItems` + main salary income (`Salário • Empresa`).
- *
- * Guarantees:
- * - Every live separated salary item (Salário Básico, Antiguidade, Feriado, etc.) is reflected in
- *   `receivedItems` for its month AND deducted from `Salário • Empresa` so Por Cobrar and
- *   Previsão Fim de Mês NEVER double-count!
- * - Any `receivedItems` entry whose `linkedIncomeId` was deleted/reverted is pruned so items
- *   never stay stuck crossed-out.
  */
 async function reconcileSalaryItemsWithLiveIncomes() {
   if (isReconciling || isBatchWriting || !jobsLoadedOnce || !incomesLoadedOnce) return;
@@ -669,7 +663,6 @@ async function reconcileSalaryItemsWithLiveIncomes() {
       const mainSalaryDoc = liveIncomesMap.get(mainSalaryId);
       const normCompany = normalizeStr(job.companyName);
 
-      // 1. Collect ALL live separated salary items belonging to this job
       const liveByMonth = new Map<string, Map<string, LiveIncomeDoc[]>>();
 
       for (const inc of liveIncomesMap.values()) {
@@ -713,8 +706,6 @@ async function reconcileSalaryItemsWithLiveIncomes() {
           (idMatch ? idMatch[2] : '') ||
           depositMonth;
 
-        // If the item landed in `depositMonth` and main salary in `depositMonth` is pending while
-        // `refMonth` is a different month whose main salary is already completed/absent, align to `depositMonth`
         if (
           depositMonth &&
           /^\d{4}-\d{2}$/.test(depositMonth) &&
@@ -868,7 +859,6 @@ async function reconcileSalaryItemsWithLiveIncomes() {
           monthsNeedingSync.add(mKey);
         }
 
-        // Always verify main salary income in Receitas matches `expectedRemaining` & `expectedTotalReceived`
         const calcCheck = calculateMonthSalary(clonedJob, mKey);
         const extraPartials = getDirectPartialReceiptsTotal(mainSalaryId, mKey);
         const expectedTotalReceived =
@@ -914,6 +904,7 @@ async function reconcileSalaryItemsWithLiveIncomes() {
   } finally {
     isReconciling = false;
     activeOverlayRefresh?.();
+    decoratePartialTotalBadges();
   }
 }
 
@@ -2582,6 +2573,131 @@ function decorateSalaryIncomeRows() {
   }
 }
 
+/**
+ * Adds a sleek emerald "Total: $ X" pill right next to every "⏳ Parcial • Já caiu ..." badge
+ * on partial-receipt income cards (both Salário and any regular partial income), so the user
+ * sees at a glance: (1) how much already landed, (2) the full total of the income, and
+ * (3) how much is still pending on the right.
+ */
+function decoratePartialTotalBadges() {
+  if (typeof document === 'undefined') return;
+
+  // Clean up any orphaned total badges whose partial badge was removed
+  const existingTotals = document.querySelectorAll<HTMLElement>(`.${TOTAL_BADGE_CLASS}`);
+  for (const totEl of Array.from(existingTotals)) {
+    const prev = totEl.previousElementSibling;
+    if (!prev || !prev.classList.contains(PARTIAL_BADGE_CLASS)) {
+      totEl.remove();
+    }
+  }
+
+  const partialBadges = document.querySelectorAll<HTMLElement>(`.${PARTIAL_BADGE_CLASS}`);
+  if (partialBadges.length === 0) return;
+
+  const activeMonth = detectActiveDashboardMonth();
+  let localPartialEntries: Array<{
+    incomeName?: string;
+    month?: string;
+    originalAmount?: number;
+    receivedSoFar?: number;
+    remainingAmount?: number;
+    currency?: CurrencyCode;
+  }> = [];
+  try {
+    const raw = localStorage.getItem(PARTIAL_STORE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        localPartialEntries = Object.values(parsed);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  for (const pBadge of Array.from(partialBadges)) {
+    const row =
+      (pBadge.closest('.rounded-2xl, .rounded-3xl, [class*="rounded-"]') as HTMLElement | null) ||
+      pBadge.parentElement;
+    if (!row) continue;
+
+    const h4Text = (row.querySelector('h4')?.textContent || '').trim();
+    const normTitle = normalizeStr(h4Text);
+
+    let totalAmount = 0;
+    let currency: CurrencyCode = 'ARS';
+
+    // 1. Live Firestore income doc (most authoritative)
+    if (normTitle) {
+      for (const inc of liveIncomesMap.values()) {
+        if (normalizeStr(inc.name || '') !== normTitle) continue;
+        const pp = inc.partialPending?.[activeMonth];
+        if (pp) {
+          const orig = Number(pp.originalAmount) || 0;
+          const sum = Math.round(((Number(pp.receivedSoFar) || 0) + (Number(pp.remainingAmount) || 0)) * 100) / 100;
+          totalAmount = orig > 0 ? orig : sum;
+          currency = inc.currency || currency;
+          break;
+        }
+      }
+    }
+
+    // 2. Fallback to local partial store
+    if (totalAmount <= 0 && normTitle) {
+      const localMatch = localPartialEntries.find(
+        (e) => e.month === activeMonth && normalizeStr(e.incomeName || '') === normTitle
+      );
+      if (localMatch) {
+        const orig = Number(localMatch.originalAmount) || 0;
+        const sum =
+          Math.round(
+            ((Number(localMatch.receivedSoFar) || 0) + (Number(localMatch.remainingAmount) || 0)) *
+              100
+          ) / 100;
+        totalAmount = orig > 0 ? orig : sum;
+        if (localMatch.currency) currency = localMatch.currency;
+      }
+    }
+
+    // 3. Fallback to LaborJob monthly netTotal for Salário rows
+    if (totalAmount <= 0 && /^Sal[aá]rio\s*[•·-]/i.test(h4Text)) {
+      const company = h4Text.replace(/^Sal[aá]rio\s*[•·-]\s*/i, '').trim();
+      const job = findJobByCompanyName(company);
+      if (job) {
+        const calc = calculateMonthSalary(job, activeMonth);
+        if (calc.netTotal > 0) {
+          totalAmount = calc.netTotal;
+          currency = job.currency;
+        }
+      }
+    }
+
+    const nextSib = pBadge.nextElementSibling as HTMLElement | null;
+    const existingTotalBadge =
+      nextSib && nextSib.classList.contains(TOTAL_BADGE_CLASS) ? nextSib : null;
+
+    if (totalAmount <= 0) {
+      if (existingTotalBadge) existingTotalBadge.remove();
+      continue;
+    }
+
+    const label = `Total: ${formatCurrency(totalAmount, currency)}`;
+
+    if (existingTotalBadge) {
+      if (existingTotalBadge.textContent !== label) {
+        existingTotalBadge.textContent = label;
+      }
+    } else {
+      const totalBadge = document.createElement('span');
+      totalBadge.className = TOTAL_BADGE_CLASS;
+      totalBadge.textContent = label;
+      totalBadge.style.cssText =
+        'display:inline-flex;align-items:center;gap:4px;margin-top:4px;margin-left:6px;padding:2px 8px;border-radius:9999px;background:#ecfdf5;border:1px solid #6ee7b7;color:#047857;font-size:10px;font-weight:800;line-height:1.4;white-space:nowrap;';
+      pBadge.insertAdjacentElement('afterend', totalBadge);
+    }
+  }
+}
+
 function attachFirestoreListeners(uid: string) {
   if (unsubJobs) unsubJobs();
   if (unsubIncomes) unsubIncomes();
@@ -2602,6 +2718,7 @@ function attachFirestoreListeners(uid: string) {
       saveCachedLaborJobs(list);
       jobsLoadedOnce = true;
       decorateSalaryIncomeRows();
+      decoratePartialTotalBadges();
       activeOverlayRefresh?.();
       void reconcileSalaryItemsWithLiveIncomes();
     },
@@ -2622,6 +2739,7 @@ function attachFirestoreListeners(uid: string) {
       }
       liveIncomesMap = nextMap;
       incomesLoadedOnce = true;
+      decoratePartialTotalBadges();
       void reconcileSalaryItemsWithLiveIncomes();
     },
     () => {}
@@ -2755,11 +2873,15 @@ export function initSalaryBreakdownViewer() {
     rafId = window.requestAnimationFrame(() => {
       rafId = null;
       decorateSalaryIncomeRows();
+      decoratePartialTotalBadges();
     });
   };
 
   const observer = new MutationObserver(scheduleDecorate);
   observer.observe(document.body, { childList: true, subtree: true });
 
-  window.setTimeout(decorateSalaryIncomeRows, 300);
+  window.setTimeout(() => {
+    decorateSalaryIncomeRows();
+    decoratePartialTotalBadges();
+  }, 300);
 }
