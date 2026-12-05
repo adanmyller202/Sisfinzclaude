@@ -7,6 +7,7 @@ import {
   onSnapshot,
   runTransaction,
   setDoc,
+  updateDoc,
 } from 'firebase/firestore';
 import { auth, db } from '../firebase/config';
 import { AccountItem, CurrencyCode } from '../types';
@@ -57,6 +58,7 @@ interface LiveIncomeDoc {
   name?: string;
   amount?: number;
   currency?: CurrencyCode;
+  recurrence?: string;
   expectedDate?: string;
   startMonth?: string;
   accountId?: string;
@@ -106,7 +108,6 @@ let activeOverlayRefresh: (() => void) | null = null;
 let isReconciling = false;
 let isBatchWriting = false;
 
-// Grace-period guard so freshly created inc_salitem_* docs are never pruned before onSnapshot arrives
 const recentlyCreatedIncomeIds = new Map<string, number>();
 
 function markRecentlyCreated(id: string) {
@@ -264,22 +265,28 @@ function resolveMainSalaryIncomeId(job: LaborJob): string {
   const defaultId = job.linkedSalaryIncomeId || `inc_salary_${job.id}`;
   if (liveIncomesMap.has(defaultId)) return defaultId;
 
+  const normCompany = normalizeStr(job.companyName);
   const targetName = normalizeStr(`Salário • ${job.companyName}`);
   for (const inc of liveIncomesMap.values()) {
     if (inc.id.startsWith('inc_salary_') && inc.laborJobId === job.id) {
       return inc.id;
     }
-    if (normalizeStr(inc.name || '') === targetName) {
+    const normIncName = normalizeStr(inc.name || '');
+    if (normIncName === targetName) {
+      return inc.id;
+    }
+    if (
+      normCompany &&
+      normIncName.startsWith('salario') &&
+      !normIncName.startsWith('salario basico') &&
+      normIncName.includes(normCompany)
+    ) {
       return inc.id;
     }
   }
   return defaultId;
 }
 
-/**
- * Sum any legacy partial-receipt incomes (`inc_partial_*`) linked to the main salary in `targetMonth`
- * so they are also deducted cleanly from the remaining salary without double counting.
- */
 function getDirectPartialReceiptsTotal(mainSalaryId: string, targetMonth: string): number {
   let sum = 0;
   for (const inc of liveIncomesMap.values()) {
@@ -358,10 +365,10 @@ function savePartialIndicatorLocally(params: {
 }
 
 /**
- * Persists the COMPLETE LaborJob document WITHOUT `{ merge: true }` so deleted keys
- * inside `monthOverrides[month].receivedItems` are genuinely removed from Firestore,
- * AND syncs the main salary income (`exceptions[targetMonth].amount` + `partialPending[targetMonth]`)
- * strictly to the remaining unpaid amount.
+ * Safely persists both the LaborJob (using targeted `updateDoc` for `receivedItems` so deleted keys
+ * are cleanly removed without violating any Firestore rules on other fields) AND the main salary
+ * income in `users/{uid}/incomes/{incomeId}` (in independent try/catch blocks so a job write error
+ * can NEVER block the Receitas / Previsão update!).
  */
 async function persistUpdatedJobAndSyncIncome(params: {
   updatedJob: LaborJob;
@@ -380,13 +387,59 @@ async function persistUpdatedJobAndSyncIncome(params: {
     : [...cached, stamped];
   saveCachedLaborJobs(nextList);
 
-  if (uid) {
-    // Full document write (NO merge: true) so deleted receivedItems keys are actually removed
-    await setDoc(doc(db, 'users', uid, 'labor_jobs', stamped.id), sanitizePayload(stamped));
+  if (!uid) return stamped;
 
-    const calc = calculateMonthSalary(stamped, targetMonth);
-    if (syncWithFinance && calc.netTotal >= 0) {
+  // 1. Persist LaborJob cleanly (never letting a failure here block the Receitas sync below!)
+  const jobRef = doc(db, 'users', uid, 'labor_jobs', stamped.id);
+  try {
+    if (scope === 'single') {
+      const monthOv = stamped.monthOverrides?.[targetMonth] || {};
+      await updateDoc(
+        jobRef,
+        sanitizePayload({
+          [`monthOverrides.${targetMonth}`]: monthOv,
+          updatedAt: now,
+        })
+      );
+    } else {
+      await setDoc(
+        jobRef,
+        sanitizePayload({
+          ...stamped,
+          userId: uid,
+        }),
+        { merge: true }
+      );
+      const monthOv = stamped.monthOverrides?.[targetMonth] || {};
+      await updateDoc(
+        jobRef,
+        sanitizePayload({
+          [`monthOverrides.${targetMonth}.receivedItems`]: monthOv.receivedItems || {},
+          updatedAt: now,
+        })
+      ).catch(() => {});
+    }
+  } catch {
+    try {
+      await setDoc(
+        jobRef,
+        sanitizePayload({
+          ...stamped,
+          userId: uid,
+        }),
+        { merge: true }
+      );
+    } catch (err2) {
+      console.warn('[SalaryBreakdown] Could not persist LaborJob:', err2);
+    }
+  }
+
+  // 2. Always sync main salary income in Receitas so Por Cobrar & Previsão stay 100% accurate
+  const calc = calculateMonthSalary(stamped, targetMonth);
+  if (syncWithFinance && calc.netTotal >= 0) {
+    try {
       const incomeId = resolveMainSalaryIncomeId(stamped);
+      const existingMainDoc = liveIncomesMap.get(incomeId);
       const extraPartials = getDirectPartialReceiptsTotal(incomeId, targetMonth);
       const totalReceivedSoFar =
         Math.round((calc.separatelyReceivedTotal + extraPartials) * 100) / 100;
@@ -447,18 +500,22 @@ async function persistUpdatedJobAndSyncIncome(params: {
             }
           : null;
 
+      const isOneOffMain = existingMainDoc?.recurrence === 'none';
+
       if (scope === 'single') {
         await setDoc(
           incomeRef,
           sanitizePayload({
             id: incomeId,
+            userId: uid,
             laborJobId: stamped.id,
-            name: `Salário • ${stamped.companyName}`,
+            name: existingMainDoc?.name || `Salário • ${stamped.companyName}`,
+            ...(isOneOffMain ? { amount: effectiveRemaining } : {}),
             category: 'Salário',
             expectedDay: 5,
-            expectedDate,
-            recurrence: 'monthly',
-            accountId: stamped.defaultAccountId || undefined,
+            expectedDate: existingMainDoc?.expectedDate || expectedDate,
+            recurrence: existingMainDoc?.recurrence || 'monthly',
+            accountId: existingMainDoc?.accountId || stamped.defaultAccountId || undefined,
             exceptions: {
               [targetMonth]: { amount: effectiveRemaining, notes: compositionNotes },
             },
@@ -477,16 +534,17 @@ async function persistUpdatedJobAndSyncIncome(params: {
           incomeRef,
           sanitizePayload({
             id: incomeId,
+            userId: uid,
             laborJobId: stamped.id,
-            name: `Salário • ${stamped.companyName}`,
-            amount: calc.netTotal,
+            name: existingMainDoc?.name || `Salário • ${stamped.companyName}`,
+            amount: isOneOffMain ? effectiveRemaining : calc.netTotal,
             currency: stamped.currency,
             category: 'Salário',
             expectedDay: 5,
-            expectedDate,
-            startMonth: targetMonth,
-            recurrence: 'monthly',
-            accountId: stamped.defaultAccountId || undefined,
+            expectedDate: existingMainDoc?.expectedDate || expectedDate,
+            startMonth: existingMainDoc?.startMonth || targetMonth,
+            recurrence: existingMainDoc?.recurrence || 'monthly',
+            accountId: existingMainDoc?.accountId || stamped.defaultAccountId || undefined,
             notes: compositionNotes,
             exceptions: {
               [targetMonth]: { amount: effectiveRemaining, notes: compositionNotes },
@@ -511,6 +569,7 @@ async function persistUpdatedJobAndSyncIncome(params: {
           statusRef,
           sanitizePayload({
             id: statusId,
+            userId: uid,
             month: targetMonth,
             itemId: incomeId,
             itemType: 'income',
@@ -534,13 +593,22 @@ async function persistUpdatedJobAndSyncIncome(params: {
 
       savePartialIndicatorLocally({
         incomeId,
-        incomeName: `Salário • ${stamped.companyName}`,
+        incomeName: existingMainDoc?.name || `Salário • ${stamped.companyName}`,
         month: targetMonth,
         originalAmount: calc.netTotal,
         receivedSoFar: totalReceivedSoFar,
         remainingAmount: effectiveRemaining,
         currency: stamped.currency,
       });
+
+      // Trigger local UI refresh for partial badges
+      try {
+        window.dispatchEvent(new Event('storage'));
+      } catch {
+        // ignore
+      }
+    } catch (err) {
+      console.warn('[SalaryBreakdown] Could not sync main salary income:', err);
     }
   }
 
@@ -548,14 +616,44 @@ async function persistUpdatedJobAndSyncIncome(params: {
 }
 
 /**
+ * Resolves a separated salary item's logical `itemId` inside a LaborJob's salary composition
+ * (even for legacy items created before explicit `salaryItemId` metadata was stored).
+ */
+function resolveItemIdForSeparatedIncome(
+  inc: LiveIncomeDoc,
+  job: LaborJob,
+  refMonth: string,
+  idMatch: RegExpMatchArray | null
+): string {
+  if (inc.salaryItemId) return inc.salaryItemId;
+  if (idMatch && idMatch[3]) return idMatch[3];
+
+  const cleanName = normalizeStr(
+    (inc.name || '')
+      .split(/\s*[•·]\s*/)[0]
+      .replace(/\s*\(Parcial(?:\s*\d+)?\)\s*$/i, '')
+  );
+
+  if (cleanName === 'salario basico') return '__base__';
+  if (cleanName.includes('extras') || cleanName.includes('bonus do mes')) return '__extra__';
+
+  const calc = calculateMonthSalary(job, refMonth);
+  const matchedBenefit = calc.benefits.find((b) => normalizeStr(b.name) === cleanName);
+  if (matchedBenefit) return matchedBenefit.id;
+
+  return `legacy_${cleanName.replace(/[^a-z0-9]+/g, '_') || inc.id}`;
+}
+
+/**
  * Bidirectional source-of-truth reconciliation between live `users/{uid}/incomes`
- * (`inc_salitem_*`) and `job.monthOverrides[month].receivedItems` + main salary income:
- * 1. Every live `inc_salitem_*` income in Firestore is guaranteed to be reflected in `receivedItems`
- *    (re-attaching any items lost during a snapshot race so they are NEVER double-counted in Receitas!).
- * 2. Any `receivedItems` entry whose `linkedIncomeId` no longer exists (and is outside the 15s grace
- *    window) is cleanly pruned so deleted/reverted items never remain stuck crossed-out.
- * 3. Ensures the main salary income (`Salário • Empresa`) in `users/{uid}/incomes` ALWAYS holds
- *    `exceptions[month].amount === remainingToReceive` so Por Cobrar and Previsão Fim de Mês are 100% accurate.
+ * and `job.monthOverrides[month].receivedItems` + main salary income (`Salário • Empresa`).
+ *
+ * Guarantees:
+ * - Every live separated salary item (Salário Básico, Antiguidade, Feriado, etc.) is reflected in
+ *   `receivedItems` for its month AND deducted from `Salário • Empresa` so Por Cobrar and
+ *   Previsão Fim de Mês NEVER double-count!
+ * - Any `receivedItems` entry whose `linkedIncomeId` was deleted/reverted is pruned so items
+ *   never stay stuck crossed-out.
  */
 async function reconcileSalaryItemsWithLiveIncomes() {
   if (isReconciling || isBatchWriting || !jobsLoadedOnce || !incomesLoadedOnce) return;
@@ -569,32 +667,75 @@ async function reconcileSalaryItemsWithLiveIncomes() {
     for (const job of liveJobs) {
       const mainSalaryId = resolveMainSalaryIncomeId(job);
       const mainSalaryDoc = liveIncomesMap.get(mainSalaryId);
+      const normCompany = normalizeStr(job.companyName);
 
-      // 1. Collect all live `inc_salitem_*` incomes belonging to this job, grouped by month -> itemId
+      // 1. Collect ALL live separated salary items belonging to this job
       const liveByMonth = new Map<string, Map<string, LiveIncomeDoc[]>>();
 
       for (const inc of liveIncomesMap.values()) {
+        if (inc.id === mainSalaryId) continue;
         if (inc.id.startsWith('inc_salary_') || inc.id.startsWith('inc_advance_')) continue;
+        if (inc.isPartialReceiptRecord || inc.id.startsWith('inc_partial_')) continue;
+
+        const normName = normalizeStr(inc.name || '');
+        if (
+          normName.startsWith('propina') ||
+          normName.includes('antecipacao') ||
+          normName.includes('adelanto') ||
+          normName.includes('adiantamento')
+        ) {
+          continue;
+        }
+        if (normName === normalizeStr(`Salário • ${job.companyName}`)) continue;
 
         const idMatch = inc.id.match(
           /^inc_salitem_(.+?)_(\d{4}-\d{2})_(.+?)(?:_p[a-zA-Z0-9_]+)?$/
         );
+        const endsWithCompany = Boolean(
+          normCompany &&
+            (normName.endsWith(`• ${normCompany}`) ||
+              normName.endsWith(`· ${normCompany}`) ||
+              normName.includes(`• ${normCompany}`))
+        );
+
         const belongsToJob =
           inc.laborJobId === job.id ||
           inc.parentSalaryIncomeId === mainSalaryId ||
-          (idMatch && idMatch[1] === job.id);
+          (idMatch && idMatch[1] === job.id) ||
+          endsWithCompany;
 
         if (!belongsToJob) continue;
-        if (!inc.salaryItemId && !idMatch) continue;
 
-        const refMonth =
+        const depositMonth =
+          inc.startMonth || (inc.expectedDate || '').slice(0, 7) || '';
+        let refMonth =
           inc.salaryRefMonth ||
           (idMatch ? idMatch[2] : '') ||
-          inc.startMonth ||
-          (inc.expectedDate || '').slice(0, 7);
-        const itemId = inc.salaryItemId || (idMatch ? idMatch[3] : '');
+          depositMonth;
 
-        if (!refMonth || !/^\d{4}-\d{2}$/.test(refMonth) || !itemId) continue;
+        // If the item landed in `depositMonth` and main salary in `depositMonth` is pending while
+        // `refMonth` is a different month whose main salary is already completed/absent, align to `depositMonth`
+        if (
+          depositMonth &&
+          /^\d{4}-\d{2}$/.test(depositMonth) &&
+          refMonth &&
+          refMonth !== depositMonth
+        ) {
+          const refMainCompleted = Boolean(
+            liveStatusesMap.get(`income_${mainSalaryId}_${refMonth}`)?.isCompleted
+          );
+          const depMainCompleted = Boolean(
+            liveStatusesMap.get(`income_${mainSalaryId}_${depositMonth}`)?.isCompleted
+          );
+          if (refMainCompleted && !depMainCompleted) {
+            refMonth = depositMonth;
+          }
+        }
+
+        if (!refMonth || !/^\d{4}-\d{2}$/.test(refMonth)) continue;
+
+        const itemId = resolveItemIdForSeparatedIncome(inc, job, refMonth, idMatch);
+        if (!itemId) continue;
 
         if (!liveByMonth.has(refMonth)) liveByMonth.set(refMonth, new Map());
         const itemMap = liveByMonth.get(refMonth)!;
@@ -602,7 +743,6 @@ async function reconcileSalaryItemsWithLiveIncomes() {
         itemMap.get(itemId)!.push(inc);
       }
 
-      // Union of months that have either existing receivedItems OR live inc_salitem_* incomes
       const candidateMonths = new Set<string>();
       for (const mKey of Object.keys(job.monthOverrides || {})) {
         const rm = job.monthOverrides?.[mKey]?.receivedItems;
@@ -634,17 +774,14 @@ async function reconcileSalaryItemsWithLiveIncomes() {
           const existingInsts = normalizeInstallments(existingEntry);
           const liveDocs = liveItemsForMonth.get(itemId) || [];
 
-          // Build authoritative installments list from liveDocs + any protected fresh IDs
           const instByIncomeId = new Map<string, ReceivedSalaryItemInstallment>();
 
-          // Keep protected fresh installments (within 15s grace period)
           for (const inst of existingInsts) {
             if (inst.linkedIncomeId && isProtectedFreshId(inst.linkedIncomeId)) {
               instByIncomeId.set(inst.linkedIncomeId, inst);
             }
           }
 
-          // Add/update every live Firestore inc_salitem_* doc
           for (const docInc of liveDocs) {
             const prevInst = existingInsts.find((x) => x.linkedIncomeId === docInc.id);
             const depMonth =
@@ -711,7 +848,6 @@ async function reconcileSalaryItemsWithLiveIncomes() {
             installments: finalInsts,
           };
 
-          // Detect if receivedItems differed from what was stored
           if (
             !existingEntry ||
             Math.abs((Number(existingEntry.amount) || 0) - sumAmt) >= 0.01 ||
@@ -732,7 +868,7 @@ async function reconcileSalaryItemsWithLiveIncomes() {
           monthsNeedingSync.add(mKey);
         }
 
-        // ALSO verify the main salary income in Receitas matches `expectedRemaining`!
+        // Always verify main salary income in Receitas matches `expectedRemaining` & `expectedTotalReceived`
         const calcCheck = calculateMonthSalary(clonedJob, mKey);
         const extraPartials = getDirectPartialReceiptsTotal(mainSalaryId, mKey);
         const expectedTotalReceived =
@@ -789,11 +925,7 @@ interface BatchReceiveItemPayload {
 }
 
 /**
- * Batch-receive all checked salary composition items in ONE atomic operation:
- * - Credits the selected account ONCE for the exact total of all checked items (when `creditNow = true`).
- * - Creates each checked item's income + monthly_status record in the same Firestore transaction.
- * - Updates `job.monthOverrides[salaryMonth].receivedItems` and re-syncs the main salary income
- *   so unchecked items remain cleanly pending (and checked items are NEVER double-counted!).
+ * Batch-receive all checked salary composition items in ONE atomic operation.
  */
 async function batchMarkCompositionItemsReceived(params: {
   job: LaborJob;
@@ -861,7 +993,6 @@ async function batchMarkCompositionItemsReceived(params: {
 
   isBatchWriting = true;
   try {
-    // Protect new IDs BEFORE any Firestore writes trigger onSnapshot
     for (const p of planned) {
       markRecentlyCreated(p.linkedIncomeId);
     }
@@ -903,6 +1034,7 @@ async function batchMarkCompositionItemsReceived(params: {
 
           const incDocPayload = sanitizePayload({
             id: p.linkedIncomeId,
+            userId: uid,
             laborJobId: job.id,
             parentSalaryIncomeId: mainSalaryId,
             salaryItemId: p.item.itemId,
@@ -927,6 +1059,7 @@ async function batchMarkCompositionItemsReceived(params: {
             statusRef,
             sanitizePayload({
               id: statusId,
+              userId: uid,
               itemId: p.linkedIncomeId,
               itemType: 'income',
               month: depositMonth,
@@ -941,7 +1074,6 @@ async function batchMarkCompositionItemsReceived(params: {
             { merge: true }
           );
 
-          // Optimistically seed liveIncomesMap immediately
           liveIncomesMap.set(p.linkedIncomeId, incDocPayload as LiveIncomeDoc);
         }
 
@@ -2483,7 +2615,6 @@ function attachFirestoreListeners(uid: string) {
       snap.forEach((d) => {
         nextMap.set(d.id, { ...(d.data() as Omit<LiveIncomeDoc, 'id'>), id: d.id });
       });
-      // Preserve any brand-new IDs inside the 15s grace window if the snapshot hasn't received them yet
       for (const [freshId] of recentlyCreatedIncomeIds.entries()) {
         if (isProtectedFreshId(freshId) && !nextMap.has(freshId) && liveIncomesMap.has(freshId)) {
           nextMap.set(freshId, liveIncomesMap.get(freshId)!);
@@ -2504,6 +2635,7 @@ function attachFirestoreListeners(uid: string) {
         nextMap.set(d.id, { ...(d.data() as Omit<LiveStatusDoc, 'id'>), id: d.id });
       });
       liveStatusesMap = nextMap;
+      void reconcileSalaryItemsWithLiveIncomes();
     },
     () => {}
   );
@@ -2522,6 +2654,10 @@ function attachFirestoreListeners(uid: string) {
     },
     () => {}
   );
+
+  window.setTimeout(() => {
+    void reconcileSalaryItemsWithLiveIncomes();
+  }, 1600);
 }
 
 let initialized = false;
