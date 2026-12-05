@@ -52,18 +52,76 @@ const MONTH_NAME_MAP: Record<string, number> = {
   dez: 12, dezembro: 12, dic: 12, diciembre: 12, dec: 12, december: 12,
 };
 
+interface LiveIncomeDoc {
+  id: string;
+  name?: string;
+  amount?: number;
+  currency?: CurrencyCode;
+  expectedDate?: string;
+  startMonth?: string;
+  accountId?: string;
+  laborJobId?: string;
+  parentSalaryIncomeId?: string;
+  parentIncomeId?: string;
+  salaryItemId?: string;
+  salaryRefMonth?: string;
+  isPartialReceiptRecord?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+  exceptions?: Record<string, { amount?: number; notes?: string; isDeleted?: boolean }>;
+  partialPending?: Record<
+    string,
+    {
+      originalAmount: number;
+      receivedSoFar: number;
+      remainingAmount: number;
+      updatedAt?: string;
+    } | null
+  >;
+}
+
+interface LiveStatusDoc {
+  id: string;
+  itemId?: string;
+  itemType?: 'bill' | 'income';
+  month?: string;
+  isCompleted?: boolean;
+  amount?: number;
+  paidDate?: string;
+}
+
 let ghostClickBlockUntil = 0;
 let liveUid: string | null = null;
 let liveJobs: LaborJob[] = [];
 let liveAccounts: AccountItem[] = [];
-let liveIncomeIds = new Set<string>();
+let liveIncomesMap = new Map<string, LiveIncomeDoc>();
+let liveStatusesMap = new Map<string, LiveStatusDoc>();
 let incomesLoadedOnce = false;
 let jobsLoadedOnce = false;
 let unsubJobs: (() => void) | null = null;
 let unsubIncomes: (() => void) | null = null;
 let unsubAccounts: (() => void) | null = null;
+let unsubStatuses: (() => void) | null = null;
 let activeOverlayRefresh: (() => void) | null = null;
-let isReconcilingOrphans = false;
+let isReconciling = false;
+let isBatchWriting = false;
+
+// Grace-period guard so freshly created inc_salitem_* docs are never pruned before onSnapshot arrives
+const recentlyCreatedIncomeIds = new Map<string, number>();
+
+function markRecentlyCreated(id: string) {
+  recentlyCreatedIncomeIds.set(id, Date.now());
+}
+
+function isProtectedFreshId(id: string): boolean {
+  const ts = recentlyCreatedIncomeIds.get(id);
+  if (!ts) return false;
+  if (Date.now() - ts > 15000) {
+    recentlyCreatedIncomeIds.delete(id);
+    return false;
+  }
+  return true;
+}
 
 function armGhostClickShield(ms = 420) {
   ghostClickBlockUntil = Date.now() + ms;
@@ -202,13 +260,43 @@ function normalizeInstallments(entry?: ReceivedSalaryItemEntry): ReceivedSalaryI
   return [];
 }
 
+function resolveMainSalaryIncomeId(job: LaborJob): string {
+  const defaultId = job.linkedSalaryIncomeId || `inc_salary_${job.id}`;
+  if (liveIncomesMap.has(defaultId)) return defaultId;
+
+  const targetName = normalizeStr(`Salário • ${job.companyName}`);
+  for (const inc of liveIncomesMap.values()) {
+    if (inc.id.startsWith('inc_salary_') && inc.laborJobId === job.id) {
+      return inc.id;
+    }
+    if (normalizeStr(inc.name || '') === targetName) {
+      return inc.id;
+    }
+  }
+  return defaultId;
+}
+
+/**
+ * Sum any legacy partial-receipt incomes (`inc_partial_*`) linked to the main salary in `targetMonth`
+ * so they are also deducted cleanly from the remaining salary without double counting.
+ */
+function getDirectPartialReceiptsTotal(mainSalaryId: string, targetMonth: string): number {
+  let sum = 0;
+  for (const inc of liveIncomesMap.values()) {
+    if (
+      (inc.isPartialReceiptRecord || inc.id.startsWith('inc_partial_')) &&
+      inc.parentIncomeId === mainSalaryId &&
+      (inc.startMonth || (inc.expectedDate || '').slice(0, 7)) === targetMonth
+    ) {
+      sum += Number(inc.amount) || 0;
+    }
+  }
+  return Math.max(0, Math.round(sum * 100) / 100);
+}
+
 /**
  * Computes the TRUE receivable amount for Salário Básico after applying all active deductions
  * (such as Antecipação / Adelanto -180.000 and payroll deduction %).
- *
- * Mathematical invariant:
- *   netBaseReceivable + sum(enabled positive benefits) + extraAmount === calc.netTotal
- * (when baseSalary >= totalDeductions).
  */
 function computeSalaryReceivableAmounts(calc: MonthlySalaryCalculation) {
   const enabledItems = calc.benefits.filter((b) => b.enabled);
@@ -271,8 +359,9 @@ function savePartialIndicatorLocally(params: {
 
 /**
  * Persists the COMPLETE LaborJob document WITHOUT `{ merge: true }` so deleted keys
- * inside `monthOverrides[month].receivedItems` are genuinely removed from Firestore
- * (fixing the bug where reverted/deleted items stayed crossed-out as "Recebido").
+ * inside `monthOverrides[month].receivedItems` are genuinely removed from Firestore,
+ * AND syncs the main salary income (`exceptions[targetMonth].amount` + `partialPending[targetMonth]`)
+ * strictly to the remaining unpaid amount.
  */
 async function persistUpdatedJobAndSyncIncome(params: {
   updatedJob: LaborJob;
@@ -285,7 +374,6 @@ async function persistUpdatedJobAndSyncIncome(params: {
   const now = new Date().toISOString();
   const stamped: LaborJob = { ...updatedJob, updatedAt: now };
 
-  // 1. Update in-memory + localStorage immediately
   const cached = loadCachedLaborJobs();
   const nextList = cached.some((j) => j.id === stamped.id)
     ? cached.map((j) => (j.id === stamped.id ? stamped : j))
@@ -293,12 +381,20 @@ async function persistUpdatedJobAndSyncIncome(params: {
   saveCachedLaborJobs(nextList);
 
   if (uid) {
-    // 2. Full document write (NO merge: true) so deleted receivedItems keys are actually removed!
+    // Full document write (NO merge: true) so deleted receivedItems keys are actually removed
     await setDoc(doc(db, 'users', uid, 'labor_jobs', stamped.id), sanitizePayload(stamped));
 
-    // 3. Sync main salary income in Receitas
     const calc = calculateMonthSalary(stamped, targetMonth);
     if (syncWithFinance && calc.netTotal >= 0) {
+      const incomeId = resolveMainSalaryIncomeId(stamped);
+      const extraPartials = getDirectPartialReceiptsTotal(incomeId, targetMonth);
+      const totalReceivedSoFar =
+        Math.round((calc.separatelyReceivedTotal + extraPartials) * 100) / 100;
+      const effectiveRemaining = Math.max(
+        0,
+        Math.round((calc.netTotal - totalReceivedSoFar) * 100) / 100
+      );
+
       const activeBenefits = calc.benefits.filter((b) => b.enabled);
       const lines: string[] = [
         `Salário Básico: ${formatCurrency(calc.baseSalary, stamped.currency)}`,
@@ -311,9 +407,9 @@ async function persistUpdatedJobAndSyncIncome(params: {
       if (calc.extraAmount > 0) {
         lines.push(`Extras do mês: +${formatCurrency(calc.extraAmount, stamped.currency)}`);
       }
-      if (calc.separatelyReceivedTotal > 0) {
+      if (totalReceivedSoFar > 0) {
         lines.push(
-          `Já recebido separadamente: -${formatCurrency(calc.separatelyReceivedTotal, stamped.currency)}`
+          `Já recebido separadamente: -${formatCurrency(totalReceivedSoFar, stamped.currency)}`
         );
       }
 
@@ -335,19 +431,18 @@ async function persistUpdatedJobAndSyncIncome(params: {
         })),
         extraAmount: calc.extraAmount,
         netTotal: calc.netTotal,
-        separatelyReceivedTotal: calc.separatelyReceivedTotal,
-        remainingToReceive: calc.remainingToReceive,
+        separatelyReceivedTotal: totalReceivedSoFar,
+        remainingToReceive: effectiveRemaining,
       };
 
-      const incomeId = stamped.linkedSalaryIncomeId || `inc_salary_${stamped.id}`;
       const expectedDate = `${targetMonth}-05`;
       const incomeRef = doc(db, 'users', uid, 'incomes', incomeId);
       const partialObj =
-        calc.separatelyReceivedTotal > 0 && calc.remainingToReceive > 0
+        totalReceivedSoFar > 0 && effectiveRemaining > 0
           ? {
               originalAmount: calc.netTotal,
-              receivedSoFar: calc.separatelyReceivedTotal,
-              remainingAmount: calc.remainingToReceive,
+              receivedSoFar: totalReceivedSoFar,
+              remainingAmount: effectiveRemaining,
               updatedAt: now,
             }
           : null;
@@ -365,7 +460,7 @@ async function persistUpdatedJobAndSyncIncome(params: {
             recurrence: 'monthly',
             accountId: stamped.defaultAccountId || undefined,
             exceptions: {
-              [targetMonth]: { amount: calc.remainingToReceive, notes: compositionNotes },
+              [targetMonth]: { amount: effectiveRemaining, notes: compositionNotes },
             },
             partialPending: {
               [targetMonth]: partialObj,
@@ -394,7 +489,7 @@ async function persistUpdatedJobAndSyncIncome(params: {
             accountId: stamped.defaultAccountId || undefined,
             notes: compositionNotes,
             exceptions: {
-              [targetMonth]: { amount: calc.remainingToReceive, notes: compositionNotes },
+              [targetMonth]: { amount: effectiveRemaining, notes: compositionNotes },
             },
             partialPending: {
               [targetMonth]: partialObj,
@@ -411,7 +506,7 @@ async function persistUpdatedJobAndSyncIncome(params: {
 
       const statusId = `income_${incomeId}_${targetMonth}`;
       const statusRef = doc(db, 'users', uid, 'monthly_status', statusId);
-      if (calc.separatelyReceivedTotal > 0 && calc.remainingToReceive <= 0) {
+      if (totalReceivedSoFar > 0 && effectiveRemaining <= 0) {
         await setDoc(
           statusRef,
           sanitizePayload({
@@ -426,8 +521,7 @@ async function persistUpdatedJobAndSyncIncome(params: {
           }),
           { merge: true }
         );
-      } else if (calc.remainingToReceive > 0) {
-        // If items were reverted and remaining > 0, ensure main salary is NOT stuck as completed=0
+      } else if (effectiveRemaining > 0) {
         const statusSnap = await getDoc(statusRef).catch(() => null);
         if (
           statusSnap?.exists() &&
@@ -443,8 +537,8 @@ async function persistUpdatedJobAndSyncIncome(params: {
         incomeName: `Salário • ${stamped.companyName}`,
         month: targetMonth,
         originalAmount: calc.netTotal,
-        receivedSoFar: calc.separatelyReceivedTotal,
-        remainingAmount: calc.remainingToReceive,
+        receivedSoFar: totalReceivedSoFar,
+        remainingAmount: effectiveRemaining,
         currency: stamped.currency,
       });
     }
@@ -454,73 +548,222 @@ async function persistUpdatedJobAndSyncIncome(params: {
 }
 
 /**
- * Self-healing reconciliation:
- * If any `receivedItems` entry in a LaborJob points to `linkedIncomeId`s that were deleted or
- * reverted back to origin (no longer exist in `users/{uid}/incomes`), automatically prune those
- * orphaned entries and save the clean LaborJob without `{ merge: true }`.
+ * Bidirectional source-of-truth reconciliation between live `users/{uid}/incomes`
+ * (`inc_salitem_*`) and `job.monthOverrides[month].receivedItems` + main salary income:
+ * 1. Every live `inc_salitem_*` income in Firestore is guaranteed to be reflected in `receivedItems`
+ *    (re-attaching any items lost during a snapshot race so they are NEVER double-counted in Receitas!).
+ * 2. Any `receivedItems` entry whose `linkedIncomeId` no longer exists (and is outside the 15s grace
+ *    window) is cleanly pruned so deleted/reverted items never remain stuck crossed-out.
+ * 3. Ensures the main salary income (`Salário • Empresa`) in `users/{uid}/incomes` ALWAYS holds
+ *    `exceptions[month].amount === remainingToReceive` so Por Cobrar and Previsão Fim de Mês are 100% accurate.
  */
-async function reconcileOrphanedReceivedItems() {
-  if (isReconcilingOrphans || !jobsLoadedOnce || !incomesLoadedOnce) return;
+async function reconcileSalaryItemsWithLiveIncomes() {
+  if (isReconciling || isBatchWriting || !jobsLoadedOnce || !incomesLoadedOnce) return;
   const uid = liveUid || auth.currentUser?.uid;
   if (!uid || !liveJobs.length) return;
 
-  isReconcilingOrphans = true;
+  isReconciling = true;
   try {
+    const accounts = loadCachedAccounts();
+
     for (const job of liveJobs) {
-      if (!job.monthOverrides) continue;
-      let jobMutated = false;
-      const dirtyMonths: string[] = [];
+      const mainSalaryId = resolveMainSalaryIncomeId(job);
+      const mainSalaryDoc = liveIncomesMap.get(mainSalaryId);
+
+      // 1. Collect all live `inc_salitem_*` incomes belonging to this job, grouped by month -> itemId
+      const liveByMonth = new Map<string, Map<string, LiveIncomeDoc[]>>();
+
+      for (const inc of liveIncomesMap.values()) {
+        if (inc.id.startsWith('inc_salary_') || inc.id.startsWith('inc_advance_')) continue;
+
+        const idMatch = inc.id.match(
+          /^inc_salitem_(.+?)_(\d{4}-\d{2})_(.+?)(?:_p[a-zA-Z0-9_]+)?$/
+        );
+        const belongsToJob =
+          inc.laborJobId === job.id ||
+          inc.parentSalaryIncomeId === mainSalaryId ||
+          (idMatch && idMatch[1] === job.id);
+
+        if (!belongsToJob) continue;
+        if (!inc.salaryItemId && !idMatch) continue;
+
+        const refMonth =
+          inc.salaryRefMonth ||
+          (idMatch ? idMatch[2] : '') ||
+          inc.startMonth ||
+          (inc.expectedDate || '').slice(0, 7);
+        const itemId = inc.salaryItemId || (idMatch ? idMatch[3] : '');
+
+        if (!refMonth || !/^\d{4}-\d{2}$/.test(refMonth) || !itemId) continue;
+
+        if (!liveByMonth.has(refMonth)) liveByMonth.set(refMonth, new Map());
+        const itemMap = liveByMonth.get(refMonth)!;
+        if (!itemMap.has(itemId)) itemMap.set(itemId, []);
+        itemMap.get(itemId)!.push(inc);
+      }
+
+      // Union of months that have either existing receivedItems OR live inc_salitem_* incomes
+      const candidateMonths = new Set<string>();
+      for (const mKey of Object.keys(job.monthOverrides || {})) {
+        const rm = job.monthOverrides?.[mKey]?.receivedItems;
+        if (rm && Object.keys(rm).length > 0) candidateMonths.add(mKey);
+      }
+      for (const mKey of liveByMonth.keys()) {
+        candidateMonths.add(mKey);
+      }
+
+      if (candidateMonths.size === 0) continue;
+
       const clonedJob: LaborJob = JSON.parse(JSON.stringify(job));
+      const monthsNeedingSync = new Set<string>();
 
-      for (const [mKey, mOv] of Object.entries(clonedJob.monthOverrides || {})) {
-        const recMap = mOv?.receivedItems;
-        if (!recMap || typeof recMap !== 'object') continue;
+      for (const mKey of candidateMonths) {
+        const existingRecMap = getMonthReceivedItemsMap(clonedJob, mKey);
+        const liveItemsForMonth = liveByMonth.get(mKey) || new Map<string, LiveIncomeDoc[]>();
 
-        let monthMutated = false;
+        const allItemIds = new Set<string>([
+          ...Object.keys(existingRecMap),
+          ...liveItemsForMonth.keys(),
+        ]);
+
         const nextRecMap: Record<string, ReceivedSalaryItemEntry> = {};
+        let monthRecChanged = false;
 
-        for (const [itemId, entry] of Object.entries(recMap)) {
-          const insts = normalizeInstallments(entry);
-          const surviving = insts.filter(
-            (inst) => inst.linkedIncomeId && liveIncomeIds.has(inst.linkedIncomeId)
+        for (const itemId of allItemIds) {
+          const existingEntry = existingRecMap[itemId];
+          const existingInsts = normalizeInstallments(existingEntry);
+          const liveDocs = liveItemsForMonth.get(itemId) || [];
+
+          // Build authoritative installments list from liveDocs + any protected fresh IDs
+          const instByIncomeId = new Map<string, ReceivedSalaryItemInstallment>();
+
+          // Keep protected fresh installments (within 15s grace period)
+          for (const inst of existingInsts) {
+            if (inst.linkedIncomeId && isProtectedFreshId(inst.linkedIncomeId)) {
+              instByIncomeId.set(inst.linkedIncomeId, inst);
+            }
+          }
+
+          // Add/update every live Firestore inc_salitem_* doc
+          for (const docInc of liveDocs) {
+            const prevInst = existingInsts.find((x) => x.linkedIncomeId === docInc.id);
+            const depMonth =
+              docInc.startMonth || (docInc.expectedDate || '').slice(0, 7) || mKey;
+            const statusDoc = liveStatusesMap.get(`income_${docInc.id}_${depMonth}`);
+            const isCredited =
+              statusDoc !== undefined
+                ? Boolean(statusDoc.isCompleted)
+                : prevInst?.creditNow ?? true;
+            const accName =
+              prevInst?.accountName ||
+              accounts.find((a) => a.id === docInc.accountId)?.name ||
+              undefined;
+
+            instByIncomeId.set(docInc.id, {
+              id: prevInst?.id || `inst_${docInc.id}`,
+              linkedIncomeId: docInc.id,
+              amount: Math.round((Number(docInc.amount) || 0) * 100) / 100,
+              creditNow: isCredited,
+              depositDate:
+                docInc.expectedDate || prevInst?.depositDate || `${depMonth}-05`,
+              accountId: docInc.accountId || prevInst?.accountId,
+              accountName: accName,
+              receivedAt:
+                prevInst?.receivedAt || docInc.createdAt || new Date().toISOString(),
+            });
+          }
+
+          const finalInsts = Array.from(instByIncomeId.values()).filter(
+            (i) => i.amount > 0
           );
 
-          if (surviving.length === insts.length && insts.length > 0) {
-            nextRecMap[itemId] = entry;
-          } else {
-            monthMutated = true;
-            if (surviving.length > 0) {
-              const sumAmt =
-                Math.round(surviving.reduce((s, x) => s + (Number(x.amount) || 0), 0) * 100) /
-                100;
-              const latest = surviving[surviving.length - 1];
-              nextRecMap[itemId] = {
-                ...entry,
-                amount: sumAmt,
-                linkedIncomeId: latest.linkedIncomeId,
-                creditNow: latest.creditNow,
-                depositDate: latest.depositDate,
-                accountId: latest.accountId,
-                accountName: latest.accountName,
-                receivedAt: latest.receivedAt,
-                installments: surviving,
-              };
-            }
+          if (finalInsts.length === 0) {
+            if (existingEntry) monthRecChanged = true;
+            continue;
+          }
+
+          const sumAmt =
+            Math.round(finalInsts.reduce((s, i) => s + i.amount, 0) * 100) / 100;
+          const latest = finalInsts[finalInsts.length - 1];
+          const cleanNameFromDoc = (liveDocs[0]?.name || '')
+            .split(/\s*[•·]\s*/)[0]
+            .replace(/\s*\(Parcial(?:\s*\d+)?\)\s*$/i, '')
+            .trim();
+          const resolvedName =
+            existingEntry?.itemName ||
+            cleanNameFromDoc ||
+            (itemId === '__base__'
+              ? 'Salário Básico'
+              : itemId === '__extra__'
+              ? 'Extras / Bônus do mês'
+              : 'Item do Salário');
+
+          nextRecMap[itemId] = {
+            itemId,
+            itemName: resolvedName,
+            amount: sumAmt,
+            linkedIncomeId: latest.linkedIncomeId,
+            creditNow: latest.creditNow,
+            depositDate: latest.depositDate,
+            accountId: latest.accountId,
+            accountName: latest.accountName,
+            receivedAt: latest.receivedAt,
+            installments: finalInsts,
+          };
+
+          // Detect if receivedItems differed from what was stored
+          if (
+            !existingEntry ||
+            Math.abs((Number(existingEntry.amount) || 0) - sumAmt) >= 0.01 ||
+            existingInsts.length !== finalInsts.length
+          ) {
+            monthRecChanged = true;
           }
         }
 
-        if (monthMutated) {
-          jobMutated = true;
-          dirtyMonths.push(mKey);
-          clonedJob.monthOverrides![mKey] = {
-            ...mOv,
-            receivedItems: nextRecMap,
+        if (monthRecChanged) {
+          clonedJob.monthOverrides = {
+            ...(clonedJob.monthOverrides || {}),
+            [mKey]: {
+              ...(clonedJob.monthOverrides?.[mKey] || {}),
+              receivedItems: nextRecMap,
+            },
           };
+          monthsNeedingSync.add(mKey);
+        }
+
+        // ALSO verify the main salary income in Receitas matches `expectedRemaining`!
+        const calcCheck = calculateMonthSalary(clonedJob, mKey);
+        const extraPartials = getDirectPartialReceiptsTotal(mainSalaryId, mKey);
+        const expectedTotalReceived =
+          Math.round((calcCheck.separatelyReceivedTotal + extraPartials) * 100) / 100;
+        const expectedRemaining = Math.max(
+          0,
+          Math.round((calcCheck.netTotal - expectedTotalReceived) * 100) / 100
+        );
+
+        if (mainSalaryDoc) {
+          const currentMainAmt =
+            mainSalaryDoc.exceptions?.[mKey]?.amount !== undefined
+              ? Number(mainSalaryDoc.exceptions[mKey].amount)
+              : Number(mainSalaryDoc.amount) || 0;
+          const currentPartialRec = Number(
+            mainSalaryDoc.partialPending?.[mKey]?.receivedSoFar ?? 0
+          );
+
+          if (
+            Math.abs(currentMainAmt - expectedRemaining) >= 0.01 ||
+            (expectedTotalReceived > 0 &&
+              expectedRemaining > 0 &&
+              Math.abs(currentPartialRec - expectedTotalReceived) >= 0.01)
+          ) {
+            monthsNeedingSync.add(mKey);
+          }
         }
       }
 
-      if (jobMutated) {
-        for (const mKey of dirtyMonths) {
+      if (monthsNeedingSync.size > 0) {
+        for (const mKey of monthsNeedingSync) {
           await persistUpdatedJobAndSyncIncome({
             updatedJob: clonedJob,
             targetMonth: mKey,
@@ -531,9 +774,9 @@ async function reconcileOrphanedReceivedItems() {
       }
     }
   } catch (err) {
-    console.warn('[SalaryBreakdown] Orphan reconciliation error:', err);
+    console.warn('[SalaryBreakdown] Reconciliation error:', err);
   } finally {
-    isReconcilingOrphans = false;
+    isReconciling = false;
     activeOverlayRefresh?.();
   }
 }
@@ -550,7 +793,7 @@ interface BatchReceiveItemPayload {
  * - Credits the selected account ONCE for the exact total of all checked items (when `creditNow = true`).
  * - Creates each checked item's income + monthly_status record in the same Firestore transaction.
  * - Updates `job.monthOverrides[salaryMonth].receivedItems` and re-syncs the main salary income
- *   so unchecked items remain cleanly pending.
+ *   so unchecked items remain cleanly pending (and checked items are NEVER double-counted!).
  */
 async function batchMarkCompositionItemsReceived(params: {
   job: LaborJob;
@@ -572,6 +815,7 @@ async function batchMarkCompositionItemsReceived(params: {
   const accounts = loadCachedAccounts();
   const selectedAcc = accounts.find((a) => a.id === accountId) || accounts[0];
   const effectiveCurrency = (selectedAcc?.currency || job.currency) as CurrencyCode;
+  const mainSalaryId = resolveMainSalaryIncomeId(job);
 
   const validItems = items.filter((it) => Number(it.amountToReceive) > 0);
   if (validItems.length === 0) return job;
@@ -615,49 +859,52 @@ async function batchMarkCompositionItemsReceived(params: {
   const totalBatchAmount =
     Math.round(planned.reduce((sum, p) => sum + p.item.amountToReceive, 0) * 100) / 100;
 
-  if (uid && totalBatchAmount > 0) {
-    const accountRef =
-      creditNow && selectedAcc ? doc(db, 'users', uid, 'accounts', selectedAcc.id) : null;
-    const monthRefLabel = formatMonthLabel(salaryMonth);
+  isBatchWriting = true;
+  try {
+    // Protect new IDs BEFORE any Firestore writes trigger onSnapshot
+    for (const p of planned) {
+      markRecentlyCreated(p.linkedIncomeId);
+    }
 
-    await runTransaction(db, async (transaction) => {
-      // Reads first (Firestore transaction requirement)
-      let nextBal: number | null = null;
-      if (accountRef && selectedAcc) {
-        const accSnap = await transaction.get(accountRef);
-        if (accSnap.exists()) {
-          const data = accSnap.data();
-          const cur = Number(data.currentBalance ?? data.initialBalance ?? 0);
-          nextBal = Math.round((cur + totalBatchAmount) * 100) / 100;
+    if (uid && totalBatchAmount > 0) {
+      const accountRef =
+        creditNow && selectedAcc ? doc(db, 'users', uid, 'accounts', selectedAcc.id) : null;
+      const monthRefLabel = formatMonthLabel(salaryMonth);
+
+      await runTransaction(db, async (transaction) => {
+        let nextBal: number | null = null;
+        if (accountRef && selectedAcc) {
+          const accSnap = await transaction.get(accountRef);
+          if (accSnap.exists()) {
+            const data = accSnap.data();
+            const cur = Number(data.currentBalance ?? data.initialBalance ?? 0);
+            nextBal = Math.round((cur + totalBatchAmount) * 100) / 100;
+          }
         }
-      }
 
-      // Writes
-      for (const p of planned) {
-        const incomeRef = doc(db, 'users', uid, 'incomes', p.linkedIncomeId);
-        const statusId = `income_${p.linkedIncomeId}_${depositMonth}`;
-        const statusRef = doc(db, 'users', uid, 'monthly_status', statusId);
+        for (const p of planned) {
+          const incomeRef = doc(db, 'users', uid, 'incomes', p.linkedIncomeId);
+          const statusId = `income_${p.linkedIncomeId}_${depositMonth}`;
+          const statusRef = doc(db, 'users', uid, 'monthly_status', statusId);
 
-        const itemTitle = p.isItemPartial
-          ? `${p.item.itemName} (Parcial ${p.installmentIdx}) • ${job.companyName}`
-          : `${p.item.itemName} • ${job.companyName}`;
-        const itemRestante = Math.max(
-          0,
-          Math.round((p.item.fullItemAmount - p.nextCumulative) * 100) / 100
-        );
-        const itemNotes = p.isItemPartial
-          ? `Recebimento parcial (${p.installmentIdx}ª parte) de ${p.item.itemName} (${monthRefLabel}) • Resta deste item: ${formatCurrency(
-              itemRestante,
-              effectiveCurrency
-            )}`
-          : `Item da composição salarial (${monthRefLabel}) recebido separadamente`;
+          const itemTitle = p.isItemPartial
+            ? `${p.item.itemName} (Parcial ${p.installmentIdx}) • ${job.companyName}`
+            : `${p.item.itemName} • ${job.companyName}`;
+          const itemRestante = Math.max(
+            0,
+            Math.round((p.item.fullItemAmount - p.nextCumulative) * 100) / 100
+          );
+          const itemNotes = p.isItemPartial
+            ? `Recebimento parcial (${p.installmentIdx}ª parte) de ${p.item.itemName} (${monthRefLabel}) • Resta deste item: ${formatCurrency(
+                itemRestante,
+                effectiveCurrency
+              )}`
+            : `Item da composição salarial (${monthRefLabel}) recebido separadamente`;
 
-        transaction.set(
-          incomeRef,
-          sanitizePayload({
+          const incDocPayload = sanitizePayload({
             id: p.linkedIncomeId,
             laborJobId: job.id,
-            parentSalaryIncomeId: job.linkedSalaryIncomeId || `inc_salary_${job.id}`,
+            parentSalaryIncomeId: mainSalaryId,
             salaryItemId: p.item.itemId,
             salaryRefMonth: salaryMonth,
             name: itemTitle,
@@ -672,116 +919,114 @@ async function batchMarkCompositionItemsReceived(params: {
             notes: itemNotes,
             createdAt: now,
             updatedAt: now,
-          })
-        );
+          });
 
-        transaction.set(
-          statusRef,
-          sanitizePayload({
-            id: statusId,
-            itemId: p.linkedIncomeId,
-            itemType: 'income',
-            month: depositMonth,
-            status: creditNow ? 'received' : 'pending',
-            isCompleted: creditNow,
-            ...(creditNow ? { completedAt: now, paidDate: safeDate } : {}),
-            accountId: selectedAcc?.id || undefined,
-            amount: p.item.amountToReceive,
-            expectedDate: safeDate,
+          transaction.set(incomeRef, incDocPayload);
+
+          transaction.set(
+            statusRef,
+            sanitizePayload({
+              id: statusId,
+              itemId: p.linkedIncomeId,
+              itemType: 'income',
+              month: depositMonth,
+              status: creditNow ? 'received' : 'pending',
+              isCompleted: creditNow,
+              ...(creditNow ? { completedAt: now, paidDate: safeDate } : {}),
+              accountId: selectedAcc?.id || undefined,
+              amount: p.item.amountToReceive,
+              expectedDate: safeDate,
+              updatedAt: now,
+            }),
+            { merge: true }
+          );
+
+          // Optimistically seed liveIncomesMap immediately
+          liveIncomesMap.set(p.linkedIncomeId, incDocPayload as LiveIncomeDoc);
+        }
+
+        if (accountRef && nextBal !== null) {
+          transaction.update(accountRef, {
+            currentBalance: nextBal,
             updatedAt: now,
-          }),
-          { merge: true }
-        );
-      }
+          });
+        }
+      });
 
-      if (accountRef && nextBal !== null) {
-        transaction.update(accountRef, {
-          currentBalance: nextBal,
-          updatedAt: now,
-        });
+      if (creditNow && selectedAcc) {
+        try {
+          const updatedAccs = accounts.map((a) =>
+            a.id === selectedAcc.id
+              ? {
+                  ...a,
+                  currentBalance:
+                    Math.round(
+                      ((Number(a.currentBalance ?? a.initialBalance ?? 0) || 0) +
+                        totalBatchAmount) *
+                        100
+                    ) / 100,
+                  updatedAt: now,
+                }
+              : a
+          );
+          localStorage.setItem(`mc_acc_${uid}_accounts`, JSON.stringify(updatedAccs));
+          localStorage.setItem('mc_acc_last_accounts', JSON.stringify(updatedAccs));
+        } catch {
+          // ignore
+        }
       }
-    });
+    }
 
-    // Register newly created IDs locally so orphan reconciler doesn't race against onSnapshot
     for (const p of planned) {
-      liveIncomeIds.add(p.linkedIncomeId);
+      const newInst: ReceivedSalaryItemInstallment = {
+        id: `inst_${p.installmentIdx}_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        linkedIncomeId: p.linkedIncomeId,
+        amount: p.item.amountToReceive,
+        creditNow,
+        depositDate: safeDate,
+        accountId: selectedAcc?.id,
+        accountName: selectedAcc?.name,
+        receivedAt: now,
+      };
+      const nextInsts = [...p.prevInstallments, newInst];
+      nextReceivedMap[p.item.itemId] = {
+        itemId: p.item.itemId,
+        itemName: p.item.itemName,
+        amount: p.nextCumulative,
+        linkedIncomeId: p.linkedIncomeId,
+        creditNow,
+        depositDate: safeDate,
+        accountId: selectedAcc?.id,
+        accountName: selectedAcc?.name,
+        receivedAt: now,
+        installments: nextInsts,
+      };
     }
 
-    // Refresh localStorage account cache immediately
-    if (creditNow && selectedAcc) {
-      try {
-        const updatedAccs = accounts.map((a) =>
-          a.id === selectedAcc.id
-            ? {
-                ...a,
-                currentBalance:
-                  Math.round(
-                    ((Number(a.currentBalance ?? a.initialBalance ?? 0) || 0) + totalBatchAmount) *
-                      100
-                  ) / 100,
-                updatedAt: now,
-              }
-            : a
-        );
-        localStorage.setItem(`mc_acc_${uid}_accounts`, JSON.stringify(updatedAccs));
-        localStorage.setItem('mc_acc_last_accounts', JSON.stringify(updatedAccs));
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  // Update job.monthOverrides[salaryMonth].receivedItems for all planned items
-  for (const p of planned) {
-    const newInst: ReceivedSalaryItemInstallment = {
-      id: `inst_${p.installmentIdx}_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      linkedIncomeId: p.linkedIncomeId,
-      amount: p.item.amountToReceive,
-      creditNow,
-      depositDate: safeDate,
-      accountId: selectedAcc?.id,
-      accountName: selectedAcc?.name,
-      receivedAt: now,
-    };
-    const nextInsts = [...p.prevInstallments, newInst];
-    nextReceivedMap[p.item.itemId] = {
-      itemId: p.item.itemId,
-      itemName: p.item.itemName,
-      amount: p.nextCumulative,
-      linkedIncomeId: p.linkedIncomeId,
-      creditNow,
-      depositDate: safeDate,
-      accountId: selectedAcc?.id,
-      accountName: selectedAcc?.name,
-      receivedAt: now,
-      installments: nextInsts,
-    };
-  }
-
-  const updatedJob: LaborJob = {
-    ...job,
-    monthOverrides: {
-      ...(job.monthOverrides || {}),
-      [salaryMonth]: {
-        ...prevMonthOv,
-        receivedItems: nextReceivedMap,
+    const updatedJob: LaborJob = {
+      ...job,
+      monthOverrides: {
+        ...(job.monthOverrides || {}),
+        [salaryMonth]: {
+          ...prevMonthOv,
+          receivedItems: nextReceivedMap,
+        },
       },
-    },
-  };
+    };
 
-  return await persistUpdatedJobAndSyncIncome({
-    updatedJob,
-    targetMonth: salaryMonth,
-    scope: 'single',
-    syncWithFinance: true,
-  });
+    return await persistUpdatedJobAndSyncIncome({
+      updatedJob,
+      targetMonth: salaryMonth,
+      scope: 'single',
+      syncWithFinance: true,
+    });
+  } finally {
+    isBatchWriting = false;
+  }
 }
 
 /**
- * Safely undo ALL installments of a separately-received item right from Composição Salarial:
- * - Reverses credited account balance (only if the linked status was completed).
- * - Deletes the linked income(s) and their monthly_status.
- * - Removes `entry.itemId` from `receivedItems` and writes full LaborJob (NO merge: true).
+ * Safely undo ALL installments of a separately-received item right from Composição Salarial.
  */
 async function undoCompositionItemAll(params: {
   job: LaborJob;
@@ -793,66 +1038,72 @@ async function undoCompositionItemAll(params: {
   const now = new Date().toISOString();
   const allInstallments = normalizeInstallments(entry);
 
-  if (uid && allInstallments.length > 0) {
-    for (const inst of allInstallments) {
-      const depMonth = (inst.depositDate || '').slice(0, 7) || salaryMonth;
-      const incomeRef = doc(db, 'users', uid, 'incomes', inst.linkedIncomeId);
-      const statusId = `income_${inst.linkedIncomeId}_${depMonth}`;
-      const statusRef = doc(db, 'users', uid, 'monthly_status', statusId);
-      const accountRef =
-        inst.creditNow && inst.accountId
-          ? doc(db, 'users', uid, 'accounts', inst.accountId)
-          : null;
+  isBatchWriting = true;
+  try {
+    if (uid && allInstallments.length > 0) {
+      for (const inst of allInstallments) {
+        const depMonth = (inst.depositDate || '').slice(0, 7) || salaryMonth;
+        const incomeRef = doc(db, 'users', uid, 'incomes', inst.linkedIncomeId);
+        const statusId = `income_${inst.linkedIncomeId}_${depMonth}`;
+        const statusRef = doc(db, 'users', uid, 'monthly_status', statusId);
+        const accountRef =
+          inst.creditNow && inst.accountId
+            ? doc(db, 'users', uid, 'accounts', inst.accountId)
+            : null;
 
-      try {
-        await runTransaction(db, async (transaction) => {
-          const incSnap = await transaction.get(incomeRef);
-          const statusSnap = await transaction.get(statusRef);
-          const wasCredited = Boolean(statusSnap.exists() && statusSnap.data()?.isCompleted);
+        try {
+          await runTransaction(db, async (transaction) => {
+            const incSnap = await transaction.get(incomeRef);
+            const statusSnap = await transaction.get(statusRef);
+            const wasCredited = Boolean(statusSnap.exists() && statusSnap.data()?.isCompleted);
 
-          if (accountRef && wasCredited && inst.amount > 0) {
-            const accSnap = await transaction.get(accountRef);
-            if (accSnap.exists()) {
-              const data = accSnap.data();
-              const cur = Number(data.currentBalance ?? data.initialBalance ?? 0);
-              transaction.update(accountRef, {
-                currentBalance: Math.round((cur - inst.amount) * 100) / 100,
-                updatedAt: now,
-              });
+            if (accountRef && wasCredited && inst.amount > 0) {
+              const accSnap = await transaction.get(accountRef);
+              if (accSnap.exists()) {
+                const data = accSnap.data();
+                const cur = Number(data.currentBalance ?? data.initialBalance ?? 0);
+                transaction.update(accountRef, {
+                  currentBalance: Math.round((cur - inst.amount) * 100) / 100,
+                  updatedAt: now,
+                });
+              }
             }
-          }
-          if (incSnap.exists()) transaction.delete(incomeRef);
-          if (statusSnap.exists()) transaction.delete(statusRef);
-        });
-      } catch {
-        await deleteDoc(incomeRef).catch(() => {});
-        await deleteDoc(statusRef).catch(() => {});
+            if (incSnap.exists()) transaction.delete(incomeRef);
+            if (statusSnap.exists()) transaction.delete(statusRef);
+          });
+        } catch {
+          await deleteDoc(incomeRef).catch(() => {});
+          await deleteDoc(statusRef).catch(() => {});
+        }
+        recentlyCreatedIncomeIds.delete(inst.linkedIncomeId);
+        liveIncomesMap.delete(inst.linkedIncomeId);
       }
-      liveIncomeIds.delete(inst.linkedIncomeId);
     }
-  }
 
-  const prevMonthOv = job.monthOverrides?.[salaryMonth] || {};
-  const nextReceivedMap = { ...getMonthReceivedItemsMap(job, salaryMonth) };
-  delete nextReceivedMap[entry.itemId];
+    const prevMonthOv = job.monthOverrides?.[salaryMonth] || {};
+    const nextReceivedMap = { ...getMonthReceivedItemsMap(job, salaryMonth) };
+    delete nextReceivedMap[entry.itemId];
 
-  const updatedJob: LaborJob = {
-    ...job,
-    monthOverrides: {
-      ...(job.monthOverrides || {}),
-      [salaryMonth]: {
-        ...prevMonthOv,
-        receivedItems: nextReceivedMap,
+    const updatedJob: LaborJob = {
+      ...job,
+      monthOverrides: {
+        ...(job.monthOverrides || {}),
+        [salaryMonth]: {
+          ...prevMonthOv,
+          receivedItems: nextReceivedMap,
+        },
       },
-    },
-  };
+    };
 
-  return await persistUpdatedJobAndSyncIncome({
-    updatedJob,
-    targetMonth: salaryMonth,
-    scope: 'single',
-    syncWithFinance: true,
-  });
+    return await persistUpdatedJobAndSyncIncome({
+      updatedJob,
+      targetMonth: salaryMonth,
+      scope: 'single',
+      syncWithFinance: true,
+    });
+  } finally {
+    isBatchWriting = false;
+  }
 }
 
 function findJobByCompanyName(companyText: string): LaborJob | null {
@@ -1010,7 +1261,6 @@ function openStackedSalaryEditor(params: {
       };
     }
 
-    // Single-month scope
     const baseBenefitsMap = new Map<string, LaborBenefit>(
       (prevSnap.benefits || []).map((b) => [b.id, b])
     );
@@ -1375,11 +1625,8 @@ function openStackedSalaryEditor(params: {
 }
 
 /**
- * Interactive Composição Salarial overlay with:
- * 1. Checkboxes on every pending item (Salário Básico líquido, Benefícios, Extras) so the user
- *    checks everything they received and confirms ONCE at the bottom — leaving unchecked items pending!
- * 2. Deductions (e.g. Antecipação -180.000) automatically subtracted from Salário Básico receivable amount.
- * 3. Direct 1-tap "Desfazer" button on already-received items + automatic Firestore orphan healing.
+ * Interactive Composição Salarial overlay with multi-select checkboxes, net Salário Básico
+ * (automatically deducting Adelantos/discounts), 1-tap Undo, and bidirectional Firestore reconciliation.
  */
 function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string) {
   closeBreakdownOverlay(false);
@@ -1390,7 +1637,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
   let currentMonth = initialMonth;
   let savedFlashMsg: string | null = null;
 
-  // Multi-select checkbox state: itemId -> custom amount to receive (defaults to remaining amount of that item)
   const selectedMap = new Map<string, number>();
   let editingPartialId: string | null = null;
   let whenMode: 'now' | 'schedule' = 'now';
@@ -1455,7 +1701,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
   }
 
   const renderContent = () => {
-    // Always pick freshest job from live snapshot
     const fresh = liveJobs.find((j) => j.id === activeJob.id);
     if (fresh) activeJob = fresh;
 
@@ -1468,7 +1713,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
       selectedAccountId = activeJob.defaultAccountId || accounts[0].id;
     }
 
-    // Build all receivable lines (Salário Básico LÍQUIDO, each Addition, Extras)
     const lines: ReceivableLine[] = [];
 
     if (calc.baseSalary > 0) {
@@ -1523,7 +1767,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
       });
     }
 
-    // Drop any selection whose item is no longer pending
     const pendingLines = lines.filter((l) => l.remainingAmount > 0.009);
     for (const selId of Array.from(selectedMap.keys())) {
       const found = pendingLines.find((l) => l.itemId === selId);
@@ -1562,7 +1805,9 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
       const isFullyDone = line.remainingAmount <= 0.009 && line.alreadyReceived > 0;
       const isPartiallyDone = line.alreadyReceived > 0 && line.remainingAmount > 0.009;
       const isChecked = !isFullyDone && selectedMap.has(line.itemId);
-      const chosenAmt = isChecked ? selectedMap.get(line.itemId) ?? line.remainingAmount : line.remainingAmount;
+      const chosenAmt = isChecked
+        ? selectedMap.get(line.itemId) ?? line.remainingAmount
+        : line.remainingAmount;
       const isEditingAmt = isChecked && editingPartialId === line.itemId;
       const isUndoingThis = undoingItemId === line.itemId;
 
@@ -1908,7 +2153,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
       ${stickyBatchBarHtml}
     `;
 
-    // Bind Header & Month Navigation
     card.querySelectorAll('[data-close-breakdown]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.preventDefault();
@@ -1949,7 +2193,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
       openEditorFromBreakdown(undefined, true);
     });
 
-    // Select All / Clear All toggle
     card.querySelector('[data-toggle-all-chk]')?.addEventListener('click', () => {
       if (allPendingSelected) {
         selectedMap.clear();
@@ -1962,7 +2205,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
       renderContent();
     });
 
-    // Toggle individual checkbox / row
     const toggleItemSelection = (itemId: string) => {
       const line = pendingLines.find((l) => l.itemId === itemId);
       if (!line) return;
@@ -1993,7 +2235,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
       });
     });
 
-    // Optional inline Partial editor on a checked item
     card.querySelectorAll<HTMLButtonElement>('[data-open-partial]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2034,7 +2275,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
       });
     });
 
-    // Direct 1-tap Undo on already received items
     card.querySelectorAll<HTMLButtonElement>('[data-undo-item]').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
@@ -2060,7 +2300,6 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
       });
     });
 
-    // Sticky Batch Action Bar handlers
     card.querySelectorAll<HTMLButtonElement>('[data-batch-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         whenMode = btn.dataset.batchMode === 'schedule' ? 'schedule' : 'now';
@@ -2151,8 +2390,7 @@ function renderSalaryBreakdownOverlay(initialJob: LaborJob, initialMonth: string
 
   document.body.appendChild(overlay);
 
-  // Trigger a background orphan check immediately when opening
-  void reconcileOrphanedReceivedItems();
+  void reconcileSalaryItemsWithLiveIncomes();
 }
 
 function decorateSalaryIncomeRows() {
@@ -2216,6 +2454,7 @@ function attachFirestoreListeners(uid: string) {
   if (unsubJobs) unsubJobs();
   if (unsubIncomes) unsubIncomes();
   if (unsubAccounts) unsubAccounts();
+  if (unsubStatuses) unsubStatuses();
 
   liveUid = uid;
   jobsLoadedOnce = false;
@@ -2232,7 +2471,7 @@ function attachFirestoreListeners(uid: string) {
       jobsLoadedOnce = true;
       decorateSalaryIncomeRows();
       activeOverlayRefresh?.();
-      void reconcileOrphanedReceivedItems();
+      void reconcileSalaryItemsWithLiveIncomes();
     },
     () => {}
   );
@@ -2240,11 +2479,31 @@ function attachFirestoreListeners(uid: string) {
   unsubIncomes = onSnapshot(
     collection(db, 'users', uid, 'incomes'),
     (snap) => {
-      const ids = new Set<string>();
-      snap.forEach((d) => ids.add(d.id));
-      liveIncomeIds = ids;
+      const nextMap = new Map<string, LiveIncomeDoc>();
+      snap.forEach((d) => {
+        nextMap.set(d.id, { ...(d.data() as Omit<LiveIncomeDoc, 'id'>), id: d.id });
+      });
+      // Preserve any brand-new IDs inside the 15s grace window if the snapshot hasn't received them yet
+      for (const [freshId] of recentlyCreatedIncomeIds.entries()) {
+        if (isProtectedFreshId(freshId) && !nextMap.has(freshId) && liveIncomesMap.has(freshId)) {
+          nextMap.set(freshId, liveIncomesMap.get(freshId)!);
+        }
+      }
+      liveIncomesMap = nextMap;
       incomesLoadedOnce = true;
-      void reconcileOrphanedReceivedItems();
+      void reconcileSalaryItemsWithLiveIncomes();
+    },
+    () => {}
+  );
+
+  unsubStatuses = onSnapshot(
+    collection(db, 'users', uid, 'monthly_status'),
+    (snap) => {
+      const nextMap = new Map<string, LiveStatusDoc>();
+      snap.forEach((d) => {
+        nextMap.set(d.id, { ...(d.data() as Omit<LiveStatusDoc, 'id'>), id: d.id });
+      });
+      liveStatusesMap = nextMap;
     },
     () => {}
   );
@@ -2280,13 +2539,16 @@ export function initSalaryBreakdownViewer() {
       liveUid = null;
       liveJobs = [];
       liveAccounts = [];
-      liveIncomeIds.clear();
+      liveIncomesMap.clear();
+      liveStatusesMap.clear();
       if (unsubJobs) unsubJobs();
       if (unsubIncomes) unsubIncomes();
       if (unsubAccounts) unsubAccounts();
+      if (unsubStatuses) unsubStatuses();
       unsubJobs = null;
       unsubIncomes = null;
       unsubAccounts = null;
+      unsubStatuses = null;
     }
   });
 
