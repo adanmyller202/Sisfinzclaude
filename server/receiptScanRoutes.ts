@@ -9,6 +9,13 @@ export interface ScannedReceiptResult {
   date: string;
 }
 
+const VISION_MODELS_FALLBACK = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-flash-latest',
+];
+
 function getTodayYYYYMMDD(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -64,7 +71,192 @@ function normalizeDateYYYYMMDD(raw: unknown, fallback: string): string {
   return fallback;
 }
 
+function extractJsonObject(rawText: string): any {
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/, '')
+    .trim();
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  const jsonSlice =
+    firstBrace !== -1 && lastBrace > firstBrace
+      ? cleaned.slice(firstBrace, lastBrace + 1)
+      : cleaned;
+  return JSON.parse(jsonSlice);
+}
+
+// Simple per-IP rate limiter for schedule image parsing (max 15 requests / 60s)
+const scheduleRateMap = new Map<string, number[]>();
+function checkScheduleRateLimit(key: string): boolean {
+  const now = Date.now();
+  const windowMs = 60_000;
+  const recent = (scheduleRateMap.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= 15) {
+    scheduleRateMap.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  scheduleRateMap.set(key, recent);
+  return true;
+}
+
+async function callGeminiVisionJson(params: {
+  apiKey: string;
+  base64Data: string;
+  mimeType: string;
+  prompt: string;
+  maxOutputTokens: number;
+  timeoutMs: number;
+  logPrefix: string;
+}): Promise<{ parsed: any; modelUsed: string }> {
+  const { apiKey, base64Data, mimeType, prompt, maxOutputTokens, timeoutMs, logPrefix } = params;
+  const ai = new GoogleGenAI({ apiKey });
+  let lastErr: any = null;
+
+  for (const modelName of VISION_MODELS_FALLBACK) {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const generatePromise = ai.models.generateContent({
+        model: modelName,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { data: base64Data, mimeType } },
+              { text: prompt },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          temperature: 0,
+          maxOutputTokens,
+        },
+      });
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timerId = setTimeout(
+          () => reject(new Error(`Timeout no modelo ${modelName}`)),
+          timeoutMs
+        );
+      });
+
+      const response = await Promise.race([generatePromise, timeoutPromise]);
+      const rawText = (response.text || '').trim();
+      if (!rawText) throw new Error(`Resposta vazia do modelo ${modelName}`);
+
+      const parsed = extractJsonObject(rawText);
+      if (parsed && typeof parsed === 'object') {
+        return { parsed, modelUsed: modelName };
+      }
+      throw new Error(`JSON inválido retornado por ${modelName}`);
+    } catch (err: any) {
+      lastErr = err;
+      console.warn(`${logPrefix} Model ${modelName} failed:`, err?.message || err);
+    } finally {
+      if (timerId) clearTimeout(timerId);
+    }
+  }
+
+  throw lastErr || new Error('Todos os modelos de visão falharam.');
+}
+
 export function mountReceiptScanRoutes(app: express.Express) {
+  // Mounted early (before legacy server.ts route) with valid Gemini Vision fallback models
+  // and without incompatible thinkingBudget: 0 config. Zero image storage.
+  app.post('/api/work/parse-schedule', async (req, res) => {
+    try {
+      const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
+      const { imageBase64, mimeType, employeeName } = req.body || {};
+
+      if (!geminiApiKey) {
+        return res.status(503).json({ error: 'Chave de IA indisponível no servidor.' });
+      }
+      if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
+        return res.status(400).json({ error: 'Imagem não fornecida.' });
+      }
+      if (imageBase64.length > 12 * 1024 * 1024) {
+        return res.status(413).json({ error: 'Imagem muito grande. Envie uma imagem menor.' });
+      }
+
+      const allowedMimeTypes = ['image/jpeg', 'image/png', 'image/webp'];
+      const safeMimeType =
+        typeof mimeType === 'string' && allowedMimeTypes.includes(mimeType)
+          ? mimeType
+          : 'image/jpeg';
+
+      const cleanBase64 = imageBase64
+        .replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')
+        .replace(/\s+/g, '');
+
+      if (!cleanBase64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64)) {
+        return res.status(400).json({ error: 'Formato de imagem inválido.' });
+      }
+
+      const clientIp =
+        (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+        req.socket.remoteAddress ||
+        'unknown';
+      if (!checkScheduleRateLimit(`work_schedule_ip:${clientIp}`)) {
+        return res.status(429).json({ error: 'Muitas imagens analisadas. Aguarde um minuto.' });
+      }
+
+      const cleanEmployeeName =
+        typeof employeeName === 'string' && employeeName.trim()
+          ? employeeName.trim().slice(0, 120)
+          : '';
+
+      const prompt = `Leia esta imagem de cronograma semanal de trabalho${
+        cleanEmployeeName ? ` exclusivamente para a linha do funcionário "${cleanEmployeeName}"` : ''
+      } e retorne APENAS um JSON válido no formato:
+{"schedule":{"mon":{"isOff":false,"startTime":"12:00","endTime":"15:00","isSplitShift":true,"splitStartTime":"20:30","splitEndTime":"01:00"},"tue":{"isOff":false,"startTime":"19:30","endTime":"01:30","isSplitShift":false},"wed":{"isOff":true,"startTime":"18:00","endTime":"02:00","isSplitShift":false},"thu":{"isOff":false,"startTime":"19:30","endTime":"01:30","isSplitShift":false},"fri":{"isOff":false,"startTime":"19:00","endTime":"01:30","isSplitShift":false},"sat":{"isOff":false,"startTime":"13:00","endTime":"16:00","isSplitShift":true,"splitStartTime":"20:30","splitEndTime":"01:30"},"sun":{"isOff":false,"startTime":"12:00","endTime":"15:00","isSplitShift":true,"splitStartTime":"20:30","splitEndTime":"01:30"}}}
+
+REGRAS OBRIGATÓRIAS:
+1. Use formato 24h HH:mm (ex.: "12:00", "01:30").
+2. Se o dia for "DESCANSO", "FRANCO", "FOLGA", "LIBRE", "VACACIONES" ou "LICENCIA", marque "isOff": true e "isSplitShift": false.
+3. TURNO CORTADO (dois intervalos na mesma célula separados por "+" ou "/", ex.: "12:00 a 15:00 + 20:30 a 01:00hs"):
+   - "startTime" = início do 1º turno ("12:00")
+   - "endTime" = FIM DO 1º TURNO ("15:00") — NUNCA coloque o horário final do 2º turno em "endTime"!
+   - "isSplitShift" = true
+   - "splitStartTime" = início do 2º turno ("20:30")
+   - "splitEndTime" = fim do 2º turno ("01:00")
+4. Se o dia tiver apenas um turno (ex.: "19:30 a 01:30hs"), marque "isSplitShift": false e não inclua splitStartTime/splitEndTime.`;
+
+      const { parsed } = await callGeminiVisionJson({
+        apiKey: geminiApiKey,
+        base64Data: cleanBase64,
+        mimeType: safeMimeType,
+        prompt,
+        maxOutputTokens: 2048,
+        timeoutMs: 18000,
+        logPrefix: '[LaborSchedule]',
+      });
+
+      const scheduleObj = parsed?.schedule || (parsed?.mon ? parsed : null);
+      if (!scheduleObj || typeof scheduleObj !== 'object') {
+        return res
+          .status(422)
+          .json({ error: 'Não foi possível identificar os dias da semana na imagem.' });
+      }
+
+      return res.json({ schedule: scheduleObj });
+    } catch (err: any) {
+      console.error('[Labor] Schedule image parse failed:', err);
+      const msg = String(err?.message || '');
+      if (msg.includes('429') || /quota|rate/i.test(msg)) {
+        return res.status(429).json({
+          error: 'Limite temporário da IA atingido. Aguarde alguns segundos e tente novamente.',
+        });
+      }
+      if (/timeout/i.test(msg)) {
+        return res.status(504).json({
+          error: 'A leitura demorou mais que o esperado. Tente novamente ou recorte só a tabela.',
+        });
+      }
+      return res.status(500).json({ error: 'Erro ao analisar a imagem do cronograma.' });
+    }
+  });
+
   app.post('/api/receipts/scan', async (req, res) => {
     try {
       const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -79,7 +271,7 @@ export function mountReceiptScanRoutes(app: express.Express) {
       }
 
       const safeMimeType = match[1];
-      const cleanBase64 = match[2];
+      const cleanBase64 = match[2].replace(/\s+/g, '');
       if (cleanBase64.length > 10 * 1024 * 1024) {
         return res.status(413).json({ error: 'Imagem muito grande. Tente aproximar do valor total.' });
       }
@@ -120,53 +312,15 @@ Regras:
 - "category": ${categoryPromptLine}
 - "date": data do ticket ou vencimento no formato YYYY-MM-DD. Se não estiver legível, use "${todayStr}".`;
 
-      const ai = new GoogleGenAI({ apiKey: geminiApiKey });
-      const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-flash-latest'];
-      let rawText = '';
-      let lastErr: any = null;
-
-      for (const modelName of modelsToTry) {
-        try {
-          const generatePromise = ai.models.generateContent({
-            model: modelName,
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  { inlineData: { data: cleanBase64, mimeType: safeMimeType } },
-                  { text: prompt },
-                ],
-              },
-            ],
-            config: {
-              responseMimeType: 'application/json',
-              temperature: 0,
-              maxOutputTokens: 220,
-              thinkingConfig: { thinkingBudget: 0 },
-            },
-          });
-
-          const timeoutPromise = new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error(`Timeout no modelo ${modelName}`)), 12000)
-          );
-
-          const response = await Promise.race([generatePromise, timeoutPromise]);
-          rawText = response.text || '';
-          if (rawText.trim()) break;
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-
-      if (!rawText.trim()) {
-        throw lastErr || new Error('Não foi possível ler o ticket.');
-      }
-
-      const cleanedJson = rawText
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/```\s*$/, '')
-        .trim();
-      const parsed = JSON.parse(cleanedJson);
+      const { parsed } = await callGeminiVisionJson({
+        apiKey: geminiApiKey,
+        base64Data: cleanBase64,
+        mimeType: safeMimeType,
+        prompt,
+        maxOutputTokens: 1024,
+        timeoutMs: 15000,
+        logPrefix: '[ReceiptScan]',
+      });
 
       const amount = parseAmountValue(parsed?.amount);
       const type: 'expense' | 'bill' = parsed?.type === 'bill' ? 'bill' : 'expense';
