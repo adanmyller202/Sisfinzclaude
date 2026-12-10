@@ -11,6 +11,7 @@ import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 import fs from 'fs';
 import { mountLinkPreviewRoutes } from './server/linkPreviewRoutes';
+import { mountReceiptScanRoutes } from './server/receiptScanRoutes';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -34,6 +35,9 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 app.use(express.json({ limit: '15mb' }));
+
+// Canonical schedule/receipt vision routes. Register before legacy routes so only one handler owns each endpoint.
+mountReceiptScanRoutes(app);
 
 // Public link metadata previews for the SisFinz Notes library
 mountLinkPreviewRoutes(app);
@@ -154,125 +158,7 @@ app.post('/api/mone/live-token', async (req, res) => {
   }
 });
 
-// Parse a weekly work schedule image in memory with Gemini Vision. No image is persisted.
-app.post('/api/work/parse-schedule', async (req, res) => {
-  try {
-    const geminiApiKey = process.env.GEMINI_API_KEY || '';
-    const { imageBase64, mimeType, employeeName } = req.body || {};
-
-    if (!geminiApiKey) {
-      res.status(503).json({ error: 'Chave de IA indisponível no servidor.' });
-      return;
-    }
-    if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
-      res.status(400).json({ error: 'Imagem não fornecida.' });
-      return;
-    }
-    if (imageBase64.length > 12 * 1024 * 1024) {
-      res.status(413).json({ error: 'Imagem muito grande. Envie uma imagem menor.' });
-      return;
-    }
-
-    const allowedMimeTypes = ['image/jpeg', 'image/png', 'image/webp'];
-    const safeMimeType = typeof mimeType === 'string' && allowedMimeTypes.includes(mimeType)
-      ? mimeType
-      : 'image/jpeg';
-    const cleanBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
-    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64)) {
-      res.status(400).json({ error: 'Formato de imagem inválido.' });
-      return;
-    }
-
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
-    if (!checkRateLimit(`work_schedule_ip:${clientIp}`)) {
-      res.status(429).json({ error: 'Muitas imagens analisadas. Aguarde um minuto.' });
-      return;
-    }
-
-    const ai = new GoogleGenAI({ apiKey: geminiApiKey });
-    const prompt = `Leia esta imagem de cronograma semanal de trabalho${typeof employeeName === 'string' && employeeName.trim() ? ` exclusivamente para a linha do funcionário "${employeeName.trim().slice(0, 120)}"` : ''} e retorne APENAS um JSON válido no formato:
-{"schedule":{"mon":{"isOff":false,"startTime":"12:00","endTime":"15:00","isSplitShift":true,"splitStartTime":"20:30","splitEndTime":"01:00"},"tue":{"isOff":false,"startTime":"19:30","endTime":"01:30","isSplitShift":false},"wed":{"isOff":true,"startTime":"18:00","endTime":"02:00","isSplitShift":false},"thu":{"isOff":false,"startTime":"19:30","endTime":"01:30","isSplitShift":false},"fri":{"isOff":false,"startTime":"19:00","endTime":"01:30","isSplitShift":false},"sat":{"isOff":false,"startTime":"13:00","endTime":"16:00","isSplitShift":true,"splitStartTime":"20:30","splitEndTime":"01:30"},"sun":{"isOff":false,"startTime":"12:00","endTime":"15:00","isSplitShift":true,"splitStartTime":"20:30","splitEndTime":"01:30"}}}
-
-REGRAS OBRIGATÓRIAS:
-1. Use formato 24h HH:mm (ex.: "12:00", "01:30").
-2. Se o dia for "DESCANSO", "FRANCO", "FOLGA", "LIBRE", "VACACIONES" ou "LICENCIA", marque "isOff": true e "isSplitShift": false.
-3. TURNO CORTADO (dois intervalos na mesma célula separados por "+" ou "/", ex.: "12:00 a 15:00 + 20:30 a 01:00hs"):
-   - "startTime" = início do 1º turno ("12:00")
-   - "endTime" = FIM DO 1º TURNO ("15:00") — NUNCA coloque o horário final do 2º turno em "endTime"!
-   - "isSplitShift" = true
-   - "splitStartTime" = início do 2º turno ("20:30")
-   - "splitEndTime" = fim do 2º turno ("01:00")
-4. Se o dia tiver apenas um turno (ex.: "19:30 a 01:30hs"), marque "isSplitShift": false e não inclua splitStartTime/splitEndTime.`;
-
-    const modelsToTry = ['gemini-flash-latest', 'gemini-3.1-flash-lite'];
-    let scheduleObj: any = null;
-    let lastErr: any = null;
-
-    for (const modelName of modelsToTry) {
-      let timerId: ReturnType<typeof setTimeout> | null = null;
-      try {
-        const generatePromise = ai.models.generateContent({
-          model: modelName,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { inlineData: { data: cleanBase64, mimeType: safeMimeType } },
-                { text: prompt },
-              ],
-            },
-          ],
-          config: {
-            responseMimeType: 'application/json',
-            temperature: 0,
-            maxOutputTokens: 1200,
-            thinkingConfig: { thinkingBudget: 0 },
-          },
-        });
-
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          timerId = setTimeout(() => reject(new Error(`Timeout no modelo ${modelName}`)), 14000);
-        });
-
-        const response = await Promise.race([generatePromise, timeoutPromise]);
-        const rawText = (response.text || '').trim();
-        if (!rawText) throw new Error('Resposta vazia da IA');
-
-        const cleanedJson = rawText
-          .replace(/^```(?:json)?\s*/i, '')
-          .replace(/```\s*$/, '')
-          .trim();
-        const firstBrace = cleanedJson.indexOf('{');
-        const lastBrace = cleanedJson.lastIndexOf('}');
-        const jsonSlice =
-          firstBrace !== -1 && lastBrace > firstBrace
-            ? cleanedJson.slice(firstBrace, lastBrace + 1)
-            : cleanedJson;
-
-        const parsed = JSON.parse(jsonSlice);
-        const candidate = parsed?.schedule || (parsed?.mon ? parsed : null);
-        if (candidate && typeof candidate === 'object') {
-          scheduleObj = candidate;
-          break;
-        }
-        throw new Error('JSON sem campo schedule');
-      } catch (e) {
-        lastErr = e;
-      } finally {
-        if (timerId) clearTimeout(timerId);
-      }
-    }
-
-    if (!scheduleObj) {
-      throw lastErr || new Error('Não foi possível identificar os dias da semana na imagem.');
-    }
-
-    res.json({ schedule: scheduleObj });
-  } catch (err) {
-    console.error('[Labor] Schedule image parse failed:', err);
-    res.status(500).json({ error: 'Erro ao analisar a imagem do cronograma.' });
-  }
-});
+// Schedule image parsing is mounted centrally in server/receiptScanRoutes.ts.
 
 // Secure Exact-Email User Lookup with Abuse & Rate-Limiting Protection (Server Token Verified)
 app.post('/api/search-user', async (req, res) => {
