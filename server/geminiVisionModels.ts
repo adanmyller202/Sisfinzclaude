@@ -5,19 +5,18 @@ const DEAD_MODEL_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const RATE_LIMIT_COOLDOWN_MS = 65 * 1000; // 65 seconds
 const DISCOVERY_TIMEOUT_MS = 3500;
 
-// Verified free-tier-friendly vision models with separate quota buckets,
-// including multimodal Gemma 3/4 models (which have independent free quotas).
+// Start with models proven to work with the server's GEMINI_API_KEY + Google's rolling aliases
+// (which automatically point to the latest active Flash models when older ones are retired).
 const STATIC_FALLBACK_MODELS = [
-  'gemini-3.8-flash',
-  'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen',
-  'gemini-3.6-flash',
-  'gemini-3-flash-preview',
-  'gemini-2.5-flash-lite',
-  'gemini-2.5-flash',
   'gemini-flash-latest',
   'gemini-flash-lite-latest',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
   'gemma-3-27b-it',
   'gemma-3-12b-it',
 ];
@@ -84,22 +83,26 @@ function isGemmaModel(modelName: string): boolean {
   return modelName.toLowerCase().startsWith('gemma-');
 }
 
-function classifyError(err: any): 'dead' | 'rate_limit' | 'auth' | 'timeout' | 'other' {
+function classifyError(err: any): 'invalid_key' | 'dead' | 'rate_limit' | 'timeout' | 'other' {
   const status = Number(err?.status || err?.code || 0);
   const msg = String(err?.message || err || '').toLowerCase();
 
+  // Only treat as invalid_key when Google explicitly rejects the API key itself.
+  // A 403 PERMISSION_DENIED on a specific model must NOT abort other models!
   if (
     status === 401 ||
-    status === 403 ||
     msg.includes('api_key_invalid') ||
     msg.includes('api key not valid') ||
-    msg.includes('permission_denied')
+    msg.includes('api key expired')
   ) {
-    return 'auth';
+    return 'invalid_key';
   }
 
   if (
+    status === 403 ||
     status === 404 ||
+    msg.includes('permission_denied') ||
+    msg.includes('403') ||
     msg.includes('404') ||
     msg.includes('not found') ||
     msg.includes('not supported') ||
@@ -136,18 +139,17 @@ function scoreDiscoveredModel(name: string): number {
     return -500;
   }
 
-  // Known high-reliability free-tier vision models
+  // Prioritize proven active model + Google rolling aliases first
   const exactScores: Record<string, number> = {
-    'gemini-3.8-flash': 1000,
-    'gemini-3.5-flash-lite': 990,
-    'gemini-3.1-flash-lite': 980,
-    'gemini-4-hydrogen': 970,
-    'gemini-3.6-flash': 960,
+    'gemini-3.1-flash-lite': 1020,
+    'gemini-flash-latest': 1010,
+    'gemini-flash-lite-latest': 1000,
+    'gemini-2.5-flash': 980,
+    'gemini-2.5-flash-lite': 970,
     'gemini-3-flash-preview': 950,
-    'gemini-2.5-flash-lite': 940,
-    'gemini-2.5-flash': 930,
-    'gemini-flash-latest': 900,
-    'gemini-flash-lite-latest': 890,
+    'gemini-3.5-flash-lite': 920,
+    'gemini-3.8-flash': 910,
+    'gemini-3.6-flash': 900,
     'gemma-3-27b-it': 840,
     'gemma-3-12b-it': 830,
   };
@@ -271,15 +273,18 @@ function buildOrderedCandidateList(discovered: string[]): string[] {
     pushIfNew(lastHealthyModel);
   }
 
-  // 3. Dynamically discovered free-tier models first
+  // 3. Proven working model & Google rolling aliases first
+  for (const m of STATIC_FALLBACK_MODELS.slice(0, 5)) pushIfNew(m);
+
+  // 4. Dynamically discovered free-tier models from Google API
   for (const m of discovered) {
     if (!PAID_ONLY_PATTERN.test(m)) pushIfNew(m);
   }
 
-  // 4. Static free-tier safety net (includes Gemini Flash/Lite + Gemma 3 vision)
-  for (const m of STATIC_FALLBACK_MODELS) pushIfNew(m);
+  // 5. Remaining static fallback models (including Gemma 3 vision)
+  for (const m of STATIC_FALLBACK_MODELS.slice(5)) pushIfNew(m);
 
-  // 5. Paid-only models at the very end (only reached if all free-tier models failed)
+  // 6. Paid-only models at the very end
   for (const m of discovered) {
     if (PAID_ONLY_PATTERN.test(m)) pushIfNew(m);
   }
@@ -342,7 +347,7 @@ export async function callResilientGeminiVisionJson(params: {
   const apiKeys = getAvailableApiKeys(apiKey);
   const errorsSummary: string[] = [];
   let sawRateLimit = false;
-  let sawAuthError = false;
+  let sawInvalidKey = false;
   let sawTimeout = false;
   let lastErr: any = null;
 
@@ -413,10 +418,9 @@ export async function callResilientGeminiVisionJson(params: {
           const kind = classifyError(err);
           const now = Date.now();
 
-          if (kind === 'auth') {
-            sawAuthError = true;
-            errorsSummary.push(`${modelName}[auth]`);
-            // Key itself is invalid; stop trying models on this key
+          if (kind === 'invalid_key') {
+            sawInvalidKey = true;
+            errorsSummary.push(`${modelName}(key_invalid)`);
             break;
           } else if (kind === 'dead') {
             deadModelsUntil.set(modelName, now + DEAD_MODEL_TTL_MS);
@@ -434,7 +438,7 @@ export async function callResilientGeminiVisionJson(params: {
             kind === 'rate_limit'
               ? '429'
               : kind === 'dead'
-              ? '404'
+              ? '403/404'
               : kind === 'timeout'
               ? 'timeout'
               : 'err';
@@ -456,8 +460,8 @@ export async function callResilientGeminiVisionJson(params: {
     const pass1Result = await tryCandidateBatch(initialCandidates, 8);
     if (pass1Result) return pass1Result;
 
-    // Self-healing live catalog refresh if budget still allows
-    if (totalBudgetMs - (Date.now() - startedAt) >= 4000) {
+    // Self-healing live catalog refresh if budget still allows (and key isn't invalid)
+    if (!sawInvalidKey && totalBudgetMs - (Date.now() - startedAt) >= 4000) {
       const freshDiscovered = await fetchActiveVisionModels(currentKey, true);
       const freshCandidates = buildOrderedCandidateList(freshDiscovered);
       const pass2Result = await tryCandidateBatch(freshCandidates, 3);
@@ -468,7 +472,7 @@ export async function callResilientGeminiVisionJson(params: {
   const compactSummary = errorsSummary.slice(0, 6).join(', ');
   console.error(`${logPrefix} All vision models failed:`, errorsSummary.join(' | '));
 
-  const finalKind = sawAuthError
+  const finalKind = sawInvalidKey
     ? 'auth'
     : sawRateLimit
     ? 'rate_limit'
