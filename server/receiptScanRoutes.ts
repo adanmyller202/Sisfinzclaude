@@ -9,11 +9,13 @@ export interface ScannedReceiptResult {
   date: string;
 }
 
+// Active Gemini Vision models (each with its own quota bucket for automatic 429 fallback)
 const VISION_MODELS_FALLBACK = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
-  'gemini-flash-latest',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-3.6-flash',
 ];
 
 function getTodayYYYYMMDD(): string {
@@ -112,6 +114,7 @@ async function callGeminiVisionJson(params: {
   const { apiKey, base64Data, mimeType, prompt, maxOutputTokens, timeoutMs, logPrefix } = params;
   const ai = new GoogleGenAI({ apiKey });
   let lastErr: any = null;
+  const errorsSummary: string[] = [];
 
   for (const modelName of VISION_MODELS_FALLBACK) {
     let timerId: ReturnType<typeof setTimeout> | null = null;
@@ -152,18 +155,21 @@ async function callGeminiVisionJson(params: {
       throw new Error(`JSON inválido retornado por ${modelName}`);
     } catch (err: any) {
       lastErr = err;
-      console.warn(`${logPrefix} Model ${modelName} failed:`, err?.message || err);
+      const reason = String(err?.message || err).slice(0, 140);
+      errorsSummary.push(`${modelName}: ${reason}`);
+      console.warn(`${logPrefix} Model ${modelName} failed:`, reason);
     } finally {
       if (timerId) clearTimeout(timerId);
     }
   }
 
+  console.error(`${logPrefix} All vision models failed:`, errorsSummary.join(' | '));
   throw lastErr || new Error('Todos os modelos de visão falharam.');
 }
 
 export function mountReceiptScanRoutes(app: express.Express) {
-  // Mounted early (before legacy server.ts route) with valid Gemini Vision fallback models
-  // and without incompatible thinkingBudget: 0 config. Zero image storage.
+  // Mounted early (before legacy server.ts route) with current active Gemini Vision models.
+  // Zero image storage: processed strictly in memory.
   app.post('/api/work/parse-schedule', async (req, res) => {
     try {
       const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -228,7 +234,7 @@ REGRAS OBRIGATÓRIAS:
         mimeType: safeMimeType,
         prompt,
         maxOutputTokens: 2048,
-        timeoutMs: 18000,
+        timeoutMs: 12000,
         logPrefix: '[LaborSchedule]',
       });
 
@@ -245,7 +251,7 @@ REGRAS OBRIGATÓRIAS:
       const msg = String(err?.message || '');
       if (msg.includes('429') || /quota|rate/i.test(msg)) {
         return res.status(429).json({
-          error: 'Limite temporário da IA atingido. Aguarde alguns segundos e tente novamente.',
+          error: 'Limite de uso da chave de IA atingido no momento. Aguarde 1 minuto ou verifique a cota da sua GEMINI_API_KEY no Google AI Studio.',
         });
       }
       if (/timeout/i.test(msg)) {
@@ -318,7 +324,7 @@ Regras:
         mimeType: safeMimeType,
         prompt,
         maxOutputTokens: 1024,
-        timeoutMs: 15000,
+        timeoutMs: 12000,
         logPrefix: '[ReceiptScan]',
       });
 
