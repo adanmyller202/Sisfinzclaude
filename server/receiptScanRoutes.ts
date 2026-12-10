@@ -1,5 +1,8 @@
 import express from 'express';
-import { callResilientGeminiVisionJson } from './geminiVisionModels';
+import {
+  callResilientGeminiVisionJson,
+  VisionAllModelsFailedError,
+} from './geminiVisionModels';
 
 export interface ScannedReceiptResult {
   type: 'expense' | 'bill';
@@ -80,8 +83,8 @@ function checkScheduleRateLimit(key: string): boolean {
 }
 
 export function mountReceiptScanRoutes(app: express.Express) {
-  // Mounted early (before legacy server.ts route) with dynamic self-healing model discovery.
-  // Zero image storage: processed strictly in memory.
+  // Mounted early (before legacy server.ts route) with dynamic self-healing model discovery
+  // and multimodal Gemma 3/4 free-tier fallback. Zero image storage: processed strictly in memory.
   app.post('/api/work/parse-schedule', async (req, res) => {
     try {
       const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -126,7 +129,7 @@ export function mountReceiptScanRoutes(app: express.Express) {
 
       const prompt = `Leia esta imagem de cronograma semanal de trabalho${
         cleanEmployeeName ? ` exclusivamente para a linha do funcionário "${cleanEmployeeName}"` : ''
-      } e retorne APENAS um JSON válido no formato:
+      } e retorne APENAS um JSON válido (sem texto antes ou depois, sem markdown) no formato:
 {"schedule":{"mon":{"isOff":false,"startTime":"12:00","endTime":"15:00","isSplitShift":true,"splitStartTime":"20:30","splitEndTime":"01:00"},"tue":{"isOff":false,"startTime":"19:30","endTime":"01:30","isSplitShift":false},"wed":{"isOff":true,"startTime":"18:00","endTime":"02:00","isSplitShift":false},"thu":{"isOff":false,"startTime":"19:30","endTime":"01:30","isSplitShift":false},"fri":{"isOff":false,"startTime":"19:00","endTime":"01:30","isSplitShift":false},"sat":{"isOff":false,"startTime":"13:00","endTime":"16:00","isSplitShift":true,"splitStartTime":"20:30","splitEndTime":"01:30"},"sun":{"isOff":false,"startTime":"12:00","endTime":"15:00","isSplitShift":true,"splitStartTime":"20:30","splitEndTime":"01:30"}}}
 
 REGRAS OBRIGATÓRIAS:
@@ -140,13 +143,14 @@ REGRAS OBRIGATÓRIAS:
    - "splitEndTime" = fim do 2º turno ("01:00")
 4. Se o dia tiver apenas um turno (ex.: "19:30 a 01:30hs"), marque "isSplitShift": false e não inclua splitStartTime/splitEndTime.`;
 
-      const { parsed } = await callResilientGeminiVisionJson({
+      const { parsed, modelUsed } = await callResilientGeminiVisionJson({
         apiKey: geminiApiKey,
         base64Data: cleanBase64,
         mimeType: safeMimeType,
         prompt,
         maxOutputTokens: 2048,
         timeoutMs: 10000,
+        totalBudgetMs: 23000,
         logPrefix: '[LaborSchedule]',
       });
 
@@ -157,20 +161,32 @@ REGRAS OBRIGATÓRIAS:
           .json({ error: 'Não foi possível identificar os dias da semana na imagem.' });
       }
 
-      return res.json({ schedule: scheduleObj });
+      return res.json({ schedule: scheduleObj, modelUsed });
     } catch (err: any) {
       console.error('[Labor] Schedule image parse failed:', err);
-      const msg = String(err?.message || '');
-      if (msg.includes('429') || /quota|rate/i.test(msg)) {
-        return res.status(429).json({
-          error: 'Limite de uso da chave de IA atingido no momento. Aguarde 1 minuto ou verifique a cota da sua GEMINI_API_KEY no Google AI Studio.',
+
+      if (err instanceof VisionAllModelsFailedError) {
+        const detailSuffix = err.summary ? ` [${err.summary}]` : '';
+        if (err.kind === 'auth') {
+          return res.status(401).json({
+            error: `Chave GEMINI_API_KEY inválida ou sem permissão no Cloud Run.${detailSuffix}`,
+          });
+        }
+        if (err.kind === 'rate_limit') {
+          return res.status(429).json({
+            error: `Cota da GEMINI_API_KEY esgotada em todos os modelos de visão.${detailSuffix}`,
+          });
+        }
+        if (err.kind === 'timeout') {
+          return res.status(504).json({
+            error: `A leitura demorou mais que o esperado. Tente novamente ou recorte só a tabela.${detailSuffix}`,
+          });
+        }
+        return res.status(500).json({
+          error: `Erro ao analisar a imagem do cronograma.${detailSuffix}`,
         });
       }
-      if (/timeout/i.test(msg)) {
-        return res.status(504).json({
-          error: 'A leitura demorou mais que o esperado. Tente novamente ou recorte só a tabela.',
-        });
-      }
+
       return res.status(500).json({ error: 'Erro ao analisar a imagem do cronograma.' });
     }
   });
@@ -213,7 +229,7 @@ REGRAS OBRIGATÓRIAS:
 
       const prompt =
         language === 'es'
-          ? `Lee rápido este ticket, recibo o factura y devuelve SOLO un JSON válido:
+          ? `Lee rápido este ticket, recibo o factura y devuelve SOLO un JSON válido (sin texto extra ni markdown):
 {"type":"expense","amount":12450.5,"name":"Supermercado Coto","category":"Alimentación","date":"${todayStr}"}
 Reglas:
 - "amount": número decimal positivo con el TOTAL pagado o a pagar. Ignora subtotales, vuelto o ítems sueltos.
@@ -221,7 +237,7 @@ Reglas:
 - "name": descripción corta y automática del comercio o tipo de gasto (máx 40 caracteres, ej: "Supermercado Coto", "Farmacia", "Factura de Luz").
 - "category": ${categoryPromptLine}
 - "date": fecha del ticket o vencimiento en formato YYYY-MM-DD. Si no se lee, usa "${todayStr}".`
-          : `Leia rapidamente este ticket, cupom fiscal ou fatura e retorne APENAS um JSON válido:
+          : `Leia rapidamente este ticket, cupom fiscal ou fatura e retorne APENAS um JSON válido (sem texto extra nem markdown):
 {"type":"expense","amount":12450.5,"name":"Supermercado Coto","category":"Alimentação","date":"${todayStr}"}
 Regras:
 - "amount": número decimal positivo com o VALOR TOTAL gasto ou a pagar. Ignore subtotais, troco/vuelto ou itens individuais.
@@ -237,6 +253,7 @@ Regras:
         prompt,
         maxOutputTokens: 1024,
         timeoutMs: 10000,
+        totalBudgetMs: 22000,
         logPrefix: '[ReceiptScan]',
       });
 
@@ -281,6 +298,11 @@ Regras:
       return res.json(result);
     } catch (err: any) {
       console.error('[ReceiptScan] Failed to parse ticket:', err);
+      if (err instanceof VisionAllModelsFailedError && err.summary) {
+        return res.status(err.kind === 'rate_limit' ? 429 : 500).json({
+          error: `Não foi possível ler o ticket no momento. [${err.summary}]`,
+        });
+      }
       return res.status(500).json({
         error: err?.message || 'Não foi possível ler o ticket. Tente tirar outra foto focando no total.',
       });

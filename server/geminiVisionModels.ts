@@ -3,21 +3,30 @@ import { GoogleGenAI } from '@google/genai';
 const DISCOVERY_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const DEAD_MODEL_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const RATE_LIMIT_COOLDOWN_MS = 65 * 1000; // 65 seconds
-const DISCOVERY_TIMEOUT_MS = 4000;
+const DISCOVERY_TIMEOUT_MS = 3500;
 
-// Official rolling aliases + current active models as static safety net
+// Verified free-tier-friendly vision models with separate quota buckets,
+// including multimodal Gemma 3/4 models (which have independent free quotas).
 const STATIC_FALLBACK_MODELS = [
-  'gemini-flash-latest',
-  'gemini-flash-lite-latest',
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-4-hydrogen',
   'gemini-3.6-flash',
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-flash-latest',
+  'gemini-flash-lite-latest',
+  'gemma-3-27b-it',
+  'gemma-3-12b-it',
 ];
 
 const EXCLUDED_MODEL_PATTERN =
-  /(embedding|aqa|imagen|veo|tts|audio|live|robotics|computer-use|deep-research|gemma|nano|learnlm|vision-pro|gemini-1\.0|gemini-1\.5)/i;
+  /(embedding|aqa|imagen|veo|tts|audio|live|robotics|computer-use|deep-research|learnlm|vision-pro|gemini-1\.0|gemini-1\.5|gemma-2|gemma-3-1b|nano-banana|genie|omni)/i;
+
+const PAID_ONLY_PATTERN =
+  /(-pro\b|pro-preview|gemini-4-carbon|gemini-4-argon|gemini-4-neon)/i;
 
 interface DiscoveredCache {
   models: string[];
@@ -40,6 +49,17 @@ function getEnvConfiguredModels(): string[] {
     .filter(Boolean);
 }
 
+function getAvailableApiKeys(primaryKey: string): string[] {
+  const candidates = [
+    primaryKey,
+    process.env.GEMINI_API_KEY_FALLBACK || '',
+    process.env.GEMINI_API_KEY_2 || '',
+  ]
+    .map((k) => k.trim())
+    .filter(Boolean);
+  return Array.from(new Set(candidates));
+}
+
 function isModelDead(modelName: string, now: number): boolean {
   const until = deadModelsUntil.get(modelName);
   if (!until) return false;
@@ -60,9 +80,23 @@ function isModelRateLimited(modelName: string, now: number): boolean {
   return true;
 }
 
-function classifyError(err: any): 'dead' | 'rate_limit' | 'other' {
+function isGemmaModel(modelName: string): boolean {
+  return modelName.toLowerCase().startsWith('gemma-');
+}
+
+function classifyError(err: any): 'dead' | 'rate_limit' | 'auth' | 'timeout' | 'other' {
   const status = Number(err?.status || err?.code || 0);
   const msg = String(err?.message || err || '').toLowerCase();
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('permission_denied')
+  ) {
+    return 'auth';
+  }
 
   if (
     status === 404 ||
@@ -87,37 +121,63 @@ function classifyError(err: any): 'dead' | 'rate_limit' | 'other' {
     return 'rate_limit';
   }
 
+  if (msg.includes('timeout')) {
+    return 'timeout';
+  }
+
   return 'other';
 }
 
 function scoreDiscoveredModel(name: string): number {
   const lower = name.toLowerCase();
+
+  // Deprioritize paid-only models so free-tier keys don't burn attempts on instant 429s
+  if (PAID_ONLY_PATTERN.test(lower)) {
+    return -500;
+  }
+
+  // Known high-reliability free-tier vision models
+  const exactScores: Record<string, number> = {
+    'gemini-3.8-flash': 1000,
+    'gemini-3.5-flash-lite': 990,
+    'gemini-3.1-flash-lite': 980,
+    'gemini-4-hydrogen': 970,
+    'gemini-3.6-flash': 960,
+    'gemini-3-flash-preview': 950,
+    'gemini-2.5-flash-lite': 940,
+    'gemini-2.5-flash': 930,
+    'gemini-flash-latest': 900,
+    'gemini-flash-lite-latest': 890,
+    'gemma-3-27b-it': 840,
+    'gemma-3-12b-it': 830,
+  };
+  if (exactScores[lower] !== undefined) {
+    return exactScores[lower];
+  }
+
   let score = 0;
 
-  // Rolling aliases are maintained by Google to always point to active models
-  if (lower === 'gemini-flash-latest') return 950;
-  if (lower === 'gemini-flash-lite-latest') return 940;
-
-  // Prefer higher Gemini major.minor versions
-  const verMatch = lower.match(/^gemini-(\d+)(?:\.(\d+))?/);
-  if (verMatch) {
-    const major = parseInt(verMatch[1], 10) || 0;
-    const minor = parseInt(verMatch[2] || '0', 10) || 0;
-    score += major * 100 + minor * 10;
+  // Dynamic future Gemini models
+  const geminiVer = lower.match(/^gemini-(\d+)(?:\.(\d+))?/);
+  if (geminiVer) {
+    const major = parseInt(geminiVer[1], 10) || 0;
+    const minor = parseInt(geminiVer[2] || '0', 10) || 0;
+    score += 500 + major * 50 + minor * 5;
+    if (lower.includes('flash-lite')) score += 45;
+    else if (lower.includes('flash')) score += 55;
+    else if (lower.includes('hydrogen')) score += 50;
   }
 
-  // Prefer fast, high-quota Flash / Flash-Lite models for vision OCR
-  if (lower.includes('flash-lite')) {
-    score += 45;
-  } else if (lower.includes('flash')) {
-    score += 55;
-  } else if (lower.includes('hydrogen')) {
-    score += 40;
-  } else if (lower.includes('pro')) {
-    score += 15;
+  // Dynamic future multimodal Gemma 4 / Gemma 3 models (separate free-only quota bucket)
+  const gemmaVer = lower.match(/^gemma-(\d+)/);
+  if (gemmaVer) {
+    const major = parseInt(gemmaVer[1], 10) || 0;
+    if (major >= 4) score += 860;
+    else if (major === 3) score += 810;
+    if (lower.includes('27b') || lower.includes('31b')) score += 15;
+    else if (lower.includes('12b')) score += 10;
   }
 
-  // Slightly prefer stable over preview/exp, and avoid dated snapshots if alias exists
   if (lower.includes('-exp')) score -= 25;
   if (lower.includes('preview')) score -= 10;
   if (/-\d{3,}$/.test(lower)) score -= 8;
@@ -163,7 +223,12 @@ async function fetchActiveVisionModels(apiKey: string, forceRefresh = false): Pr
           : [];
         if (methods.length > 0 && !methods.includes('generateContent')) return false;
         const shortName = String(m?.name || '').replace(/^models\//, '').trim();
-        if (!shortName.toLowerCase().startsWith('gemini-')) return false;
+        const lower = shortName.toLowerCase();
+        const isGeminiOrGemma =
+          lower.startsWith('gemini-') ||
+          lower.startsWith('gemma-4') ||
+          lower.startsWith('gemma-3-');
+        if (!isGeminiOrGemma) return false;
         if (EXCLUDED_MODEL_PATTERN.test(shortName)) return false;
         return true;
       })
@@ -206,16 +271,20 @@ function buildOrderedCandidateList(discovered: string[]): string[] {
     pushIfNew(lastHealthyModel);
   }
 
-  // 3. Dynamically discovered active models from Google API
-  for (const m of discovered) pushIfNew(m);
+  // 3. Dynamically discovered free-tier models first
+  for (const m of discovered) {
+    if (!PAID_ONLY_PATTERN.test(m)) pushIfNew(m);
+  }
 
-  // 4. Static safety net
+  // 4. Static free-tier safety net (includes Gemini Flash/Lite + Gemma 3 vision)
   for (const m of STATIC_FALLBACK_MODELS) pushIfNew(m);
 
-  // Filter out models currently known as discontinued/dead
-  const alive = ordered.filter((m) => !isModelDead(m, now));
+  // 5. Paid-only models at the very end (only reached if all free-tier models failed)
+  for (const m of discovered) {
+    if (PAID_ONLY_PATTERN.test(m)) pushIfNew(m);
+  }
 
-  // Put non-rate-limited models first; keep rate-limited ones at the end just in case
+  const alive = ordered.filter((m) => !isModelDead(m, now));
   const ready = alive.filter((m) => !isModelRateLimited(m, now));
   const cooling = alive.filter((m) => isModelRateLimited(m, now));
 
@@ -236,6 +305,18 @@ function extractJsonObject(rawText: string): any {
   return JSON.parse(jsonSlice);
 }
 
+export class VisionAllModelsFailedError extends Error {
+  public readonly kind: 'rate_limit' | 'auth' | 'timeout' | 'other';
+  public readonly summary: string;
+
+  constructor(message: string, kind: 'rate_limit' | 'auth' | 'timeout' | 'other', summary: string) {
+    super(message);
+    this.name = 'VisionAllModelsFailedError';
+    this.kind = kind;
+    this.summary = summary;
+  }
+}
+
 export async function callResilientGeminiVisionJson(params: {
   apiKey: string;
   base64Data: string;
@@ -243,104 +324,161 @@ export async function callResilientGeminiVisionJson(params: {
   prompt: string;
   maxOutputTokens: number;
   timeoutMs: number;
+  totalBudgetMs?: number;
   logPrefix: string;
 }): Promise<{ parsed: any; modelUsed: string }> {
-  const { apiKey, base64Data, mimeType, prompt, maxOutputTokens, timeoutMs, logPrefix } = params;
-  const ai = new GoogleGenAI({ apiKey });
+  const {
+    apiKey,
+    base64Data,
+    mimeType,
+    prompt,
+    maxOutputTokens,
+    timeoutMs,
+    totalBudgetMs = 23000,
+    logPrefix,
+  } = params;
 
-  const tried = new Set<string>();
+  const startedAt = Date.now();
+  const apiKeys = getAvailableApiKeys(apiKey);
   const errorsSummary: string[] = [];
+  let sawRateLimit = false;
+  let sawAuthError = false;
+  let sawTimeout = false;
   let lastErr: any = null;
-  let didLiveRefresh = false;
 
-  const tryCandidateBatch = async (candidates: string[], maxAttempts: number) => {
-    let attempts = 0;
+  for (let keyIdx = 0; keyIdx < apiKeys.length; keyIdx++) {
+    const currentKey = apiKeys[keyIdx];
+    const ai = new GoogleGenAI({ apiKey: currentKey });
+    const tried = new Set<string>();
 
-    for (const modelName of candidates) {
-      if (tried.has(modelName)) continue;
-      if (attempts >= maxAttempts) break;
+    const tryCandidateBatch = async (candidates: string[], maxAttempts: number) => {
+      let attempts = 0;
 
-      tried.add(modelName);
-      attempts++;
+      for (const modelName of candidates) {
+        if (tried.has(modelName)) continue;
+        if (attempts >= maxAttempts) break;
 
-      let timerId: ReturnType<typeof setTimeout> | null = null;
-      try {
-        const generatePromise = ai.models.generateContent({
-          model: modelName,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { inlineData: { data: base64Data, mimeType } },
-                { text: prompt },
-              ],
-            },
-          ],
-          config: {
-            responseMimeType: 'application/json',
+        const remainingBudget = totalBudgetMs - (Date.now() - startedAt);
+        if (remainingBudget < 2500) break;
+
+        tried.add(modelName);
+        attempts++;
+
+        const effectiveTimeout = Math.min(timeoutMs, Math.max(2500, remainingBudget - 300));
+        let timerId: ReturnType<typeof setTimeout> | null = null;
+
+        try {
+          // Gemma models reject responseMimeType: 'application/json' with 400 INVALID_ARGUMENT
+          const config: Record<string, any> = {
             temperature: 0,
             maxOutputTokens,
-          },
-        });
+          };
+          if (!isGemmaModel(modelName)) {
+            config.responseMimeType = 'application/json';
+          }
 
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          timerId = setTimeout(
-            () => reject(new Error(`Timeout no modelo ${modelName}`)),
-            timeoutMs
+          const generatePromise = ai.models.generateContent({
+            model: modelName,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { inlineData: { data: base64Data, mimeType } },
+                  { text: prompt },
+                ],
+              },
+            ],
+            config,
+          });
+
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timerId = setTimeout(
+              () => reject(new Error(`Timeout no modelo ${modelName}`)),
+              effectiveTimeout
+            );
+          });
+
+          const response = await Promise.race([generatePromise, timeoutPromise]);
+          const rawText = (response.text || '').trim();
+          if (!rawText) throw new Error(`Resposta vazia do modelo ${modelName}`);
+
+          const parsed = extractJsonObject(rawText);
+          if (parsed && typeof parsed === 'object') {
+            lastHealthyModel = modelName;
+            return { parsed, modelUsed: modelName };
+          }
+          throw new Error(`JSON inválido retornado por ${modelName}`);
+        } catch (err: any) {
+          lastErr = err;
+          const kind = classifyError(err);
+          const now = Date.now();
+
+          if (kind === 'auth') {
+            sawAuthError = true;
+            errorsSummary.push(`${modelName}[auth]`);
+            // Key itself is invalid; stop trying models on this key
+            break;
+          } else if (kind === 'dead') {
+            deadModelsUntil.set(modelName, now + DEAD_MODEL_TTL_MS);
+            if (lastHealthyModel === modelName) lastHealthyModel = null;
+            discoveredCache = null;
+          } else if (kind === 'rate_limit') {
+            sawRateLimit = true;
+            rateLimitedUntil.set(modelName, now + RATE_LIMIT_COOLDOWN_MS);
+            if (lastHealthyModel === modelName) lastHealthyModel = null;
+          } else if (kind === 'timeout') {
+            sawTimeout = true;
+          }
+
+          const shortCode =
+            kind === 'rate_limit'
+              ? '429'
+              : kind === 'dead'
+              ? '404'
+              : kind === 'timeout'
+              ? 'timeout'
+              : 'err';
+          errorsSummary.push(`${modelName}(${shortCode})`);
+          console.warn(
+            `${logPrefix} [key#${keyIdx + 1}] Model ${modelName} (${kind}) failed:`,
+            String(err?.message || err).slice(0, 160)
           );
-        });
-
-        const response = await Promise.race([generatePromise, timeoutPromise]);
-        const rawText = (response.text || '').trim();
-        if (!rawText) throw new Error(`Resposta vazia do modelo ${modelName}`);
-
-        const parsed = extractJsonObject(rawText);
-        if (parsed && typeof parsed === 'object') {
-          lastHealthyModel = modelName;
-          return { parsed, modelUsed: modelName };
+        } finally {
+          if (timerId) clearTimeout(timerId);
         }
-        throw new Error(`JSON inválido retornado por ${modelName}`);
-      } catch (err: any) {
-        lastErr = err;
-        const kind = classifyError(err);
-        const now = Date.now();
-
-        if (kind === 'dead') {
-          deadModelsUntil.set(modelName, now + DEAD_MODEL_TTL_MS);
-          if (lastHealthyModel === modelName) lastHealthyModel = null;
-          // Invalidate discovery cache so newly released models are fetched
-          discoveredCache = null;
-        } else if (kind === 'rate_limit') {
-          rateLimitedUntil.set(modelName, now + RATE_LIMIT_COOLDOWN_MS);
-          if (lastHealthyModel === modelName) lastHealthyModel = null;
-        }
-
-        const reason = String(err?.message || err).slice(0, 140);
-        errorsSummary.push(`${modelName}[${kind}]: ${reason}`);
-        console.warn(`${logPrefix} Model ${modelName} (${kind}) failed:`, reason);
-      } finally {
-        if (timerId) clearTimeout(timerId);
       }
+
+      return null;
+    };
+
+    const initialDiscovered = await fetchActiveVisionModels(currentKey, false);
+    const initialCandidates = buildOrderedCandidateList(initialDiscovered);
+    const pass1Result = await tryCandidateBatch(initialCandidates, 8);
+    if (pass1Result) return pass1Result;
+
+    // Self-healing live catalog refresh if budget still allows
+    if (totalBudgetMs - (Date.now() - startedAt) >= 4000) {
+      const freshDiscovered = await fetchActiveVisionModels(currentKey, true);
+      const freshCandidates = buildOrderedCandidateList(freshDiscovered);
+      const pass2Result = await tryCandidateBatch(freshCandidates, 3);
+      if (pass2Result) return pass2Result;
     }
-
-    return null;
-  };
-
-  // Pass 1: Use cached/discovered active models
-  const initialDiscovered = await fetchActiveVisionModels(apiKey, false);
-  const initialCandidates = buildOrderedCandidateList(initialDiscovered);
-  const pass1Result = await tryCandidateBatch(initialCandidates, 4);
-  if (pass1Result) return pass1Result;
-
-  // Pass 2 (Self-healing): Force-refresh live model catalog from Google API and try any unseen active models
-  if (!didLiveRefresh) {
-    didLiveRefresh = true;
-    const freshDiscovered = await fetchActiveVisionModels(apiKey, true);
-    const freshCandidates = buildOrderedCandidateList(freshDiscovered);
-    const pass2Result = await tryCandidateBatch(freshCandidates, 2);
-    if (pass2Result) return pass2Result;
   }
 
+  const compactSummary = errorsSummary.slice(0, 6).join(', ');
   console.error(`${logPrefix} All vision models failed:`, errorsSummary.join(' | '));
-  throw lastErr || new Error('Todos os modelos de visão falharam.');
+
+  const finalKind = sawAuthError
+    ? 'auth'
+    : sawRateLimit
+    ? 'rate_limit'
+    : sawTimeout
+    ? 'timeout'
+    : 'other';
+
+  throw new VisionAllModelsFailedError(
+    String(lastErr?.message || 'Todos os modelos de visão falharam.'),
+    finalKind,
+    compactSummary
+  );
 }
