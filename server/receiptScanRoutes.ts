@@ -1,5 +1,5 @@
 import express from 'express';
-import { GoogleGenAI } from '@google/genai';
+import { callResilientGeminiVisionJson } from './geminiVisionModels';
 
 export interface ScannedReceiptResult {
   type: 'expense' | 'bill';
@@ -8,15 +8,6 @@ export interface ScannedReceiptResult {
   category: string;
   date: string;
 }
-
-// Active Gemini Vision models (each with its own quota bucket for automatic 429 fallback)
-const VISION_MODELS_FALLBACK = [
-  'gemini-3.8-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen',
-  'gemini-3.6-flash',
-];
 
 function getTodayYYYYMMDD(): string {
   const now = new Date();
@@ -73,20 +64,6 @@ function normalizeDateYYYYMMDD(raw: unknown, fallback: string): string {
   return fallback;
 }
 
-function extractJsonObject(rawText: string): any {
-  const cleaned = rawText
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/```\s*$/, '')
-    .trim();
-  const firstBrace = cleaned.indexOf('{');
-  const lastBrace = cleaned.lastIndexOf('}');
-  const jsonSlice =
-    firstBrace !== -1 && lastBrace > firstBrace
-      ? cleaned.slice(firstBrace, lastBrace + 1)
-      : cleaned;
-  return JSON.parse(jsonSlice);
-}
-
 // Simple per-IP rate limiter for schedule image parsing (max 15 requests / 60s)
 const scheduleRateMap = new Map<string, number[]>();
 function checkScheduleRateLimit(key: string): boolean {
@@ -102,73 +79,8 @@ function checkScheduleRateLimit(key: string): boolean {
   return true;
 }
 
-async function callGeminiVisionJson(params: {
-  apiKey: string;
-  base64Data: string;
-  mimeType: string;
-  prompt: string;
-  maxOutputTokens: number;
-  timeoutMs: number;
-  logPrefix: string;
-}): Promise<{ parsed: any; modelUsed: string }> {
-  const { apiKey, base64Data, mimeType, prompt, maxOutputTokens, timeoutMs, logPrefix } = params;
-  const ai = new GoogleGenAI({ apiKey });
-  let lastErr: any = null;
-  const errorsSummary: string[] = [];
-
-  for (const modelName of VISION_MODELS_FALLBACK) {
-    let timerId: ReturnType<typeof setTimeout> | null = null;
-    try {
-      const generatePromise = ai.models.generateContent({
-        model: modelName,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { inlineData: { data: base64Data, mimeType } },
-              { text: prompt },
-            ],
-          },
-        ],
-        config: {
-          responseMimeType: 'application/json',
-          temperature: 0,
-          maxOutputTokens,
-        },
-      });
-
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timerId = setTimeout(
-          () => reject(new Error(`Timeout no modelo ${modelName}`)),
-          timeoutMs
-        );
-      });
-
-      const response = await Promise.race([generatePromise, timeoutPromise]);
-      const rawText = (response.text || '').trim();
-      if (!rawText) throw new Error(`Resposta vazia do modelo ${modelName}`);
-
-      const parsed = extractJsonObject(rawText);
-      if (parsed && typeof parsed === 'object') {
-        return { parsed, modelUsed: modelName };
-      }
-      throw new Error(`JSON inválido retornado por ${modelName}`);
-    } catch (err: any) {
-      lastErr = err;
-      const reason = String(err?.message || err).slice(0, 140);
-      errorsSummary.push(`${modelName}: ${reason}`);
-      console.warn(`${logPrefix} Model ${modelName} failed:`, reason);
-    } finally {
-      if (timerId) clearTimeout(timerId);
-    }
-  }
-
-  console.error(`${logPrefix} All vision models failed:`, errorsSummary.join(' | '));
-  throw lastErr || new Error('Todos os modelos de visão falharam.');
-}
-
 export function mountReceiptScanRoutes(app: express.Express) {
-  // Mounted early (before legacy server.ts route) with current active Gemini Vision models.
+  // Mounted early (before legacy server.ts route) with dynamic self-healing model discovery.
   // Zero image storage: processed strictly in memory.
   app.post('/api/work/parse-schedule', async (req, res) => {
     try {
@@ -228,13 +140,13 @@ REGRAS OBRIGATÓRIAS:
    - "splitEndTime" = fim do 2º turno ("01:00")
 4. Se o dia tiver apenas um turno (ex.: "19:30 a 01:30hs"), marque "isSplitShift": false e não inclua splitStartTime/splitEndTime.`;
 
-      const { parsed } = await callGeminiVisionJson({
+      const { parsed } = await callResilientGeminiVisionJson({
         apiKey: geminiApiKey,
         base64Data: cleanBase64,
         mimeType: safeMimeType,
         prompt,
         maxOutputTokens: 2048,
-        timeoutMs: 12000,
+        timeoutMs: 10000,
         logPrefix: '[LaborSchedule]',
       });
 
@@ -318,13 +230,13 @@ Regras:
 - "category": ${categoryPromptLine}
 - "date": data do ticket ou vencimento no formato YYYY-MM-DD. Se não estiver legível, use "${todayStr}".`;
 
-      const { parsed } = await callGeminiVisionJson({
+      const { parsed } = await callResilientGeminiVisionJson({
         apiKey: geminiApiKey,
         base64Data: cleanBase64,
         mimeType: safeMimeType,
         prompt,
         maxOutputTokens: 1024,
-        timeoutMs: 12000,
+        timeoutMs: 10000,
         logPrefix: '[ReceiptScan]',
       });
 
